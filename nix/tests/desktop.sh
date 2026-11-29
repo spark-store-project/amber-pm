@@ -17,6 +17,14 @@ Icon=/var/lib/apm/apm/files/ace-env/var/lib/apm/test-app/entries/icons/hicolor/4
 EOF
 cp "$entries/applications/test.desktop" "$entries/autostart/test.desktop"
 printf 'icon\n' > "$entries/icons/hicolor/48x48/apps/test.png"
+for spelling in coreusr core//usr core/usr; do
+    name="${spelling//\//-}"
+    printf '[Desktop Entry]\nType=Application\nName=Icon repair\nIcon=/var/lib/apm/test-app/files/%s/share/icons/test.png\n' \
+        "$spelling" > "$entries/applications/$name.desktop"
+done
+printf '[Desktop Entry]\nIcon=/usr/share/icons/host.png\n' > "$entries/applications/host.desktop"
+printf '[Desktop Entry]\nIcon=/var/lib/apm/test-app/files/coreusr/share/icons/linked.png\n' > "$work/linked.desktop"
+ln -s "$work/linked.desktop" "$entries/applications/linked.desktop"
 cat > "$entries/mime/packages/test.xml" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
@@ -44,6 +52,12 @@ cmp "$legacy/test-app/entries/icons/hicolor/48x48/apps/test.png" \
     "$entries/icons/hicolor/48x48/apps/test.png"
 test ! -L "$legacy/preserve-app"
 test "$(cat "$legacy/preserve-app/sentinel")" = 'real data'
+for name in coreusr core--usr core-usr; do
+    grep -qx 'Icon=/var/lib/apm/test-app/files/core/usr/share/icons/test.png' "$share/applications/$name.desktop"
+done
+grep -qx 'Icon=/usr/share/icons/host.png' "$share/applications/host.desktop"
+test -L "$entries/applications/linked.desktop"
+grep -qx 'Icon=/var/lib/apm/test-app/files/coreusr/share/icons/linked.png' "$work/linked.desktop"
 test ! -e "$APM_ROOT"
 "$package/bin/amber-pm-desktop-fix"
 test "$(grep -c '^X-APM-APPID=' "$entries/applications/test.desktop")" = 1
@@ -56,4 +70,4 @@ test ! -L "$APM_STATE_DIR/apm-compat/xdg/autostart/test.desktop"
 test ! -L "$legacy/test-app"
 test "$(cat "$legacy/preserve-app/sentinel")" = 'real data'
 test ! -e "$APM_ROOT"
-echo 'PASS: desktop refresh repairs legacy icons in isolated state, preserves real data and cleans removed links'
+echo 'PASS: desktop refresh repairs legacy and malformed icons in isolated state, preserves real data and cleans removed links'

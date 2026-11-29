@@ -88,7 +88,7 @@ pkgs.callPackage /path/to/amber-pm/nix/package.nix { }
 
 ```nix
 pkgs.callPackage /path/to/amber-pm/nix/package.nix {
-  version = "2.0.1";
+  version = "2.0.3";
   src = pkgs.lib.cleanSource /path/to/amber-pm-source;
 }
 ```
@@ -211,7 +211,7 @@ NVIDIA 配置支持 `/run/opengl-driver` 与 32 位驱动目录；仍须由宿�
 | --- | --- |
 | Nix 包及 CLI | 传统 `nix-build`、version/help、随包 keyring、解释器及依赖检查 |
 | 官方在线索引 | 隔离 `APM_ROOT` 实际 update，随包公钥通过 InRelease 签名与索引 SHA256 校验；损坏本地 deb 被 ssinstall 拒绝 |
-| 原生包管理 | 127 项本地假仓库回归：依赖、安装/升级/卸载、路径检查、ssinstall/ssaudit、乱序多版本及 epoch 候选字段一致性；公共源码及 Nix 构建包均通过，与参数及补全测试共 214 项 |
+| 原生包管理 | 133 项本地假仓库回归：依赖、安装/升级/卸载、路径检查、ssinstall/ssaudit、乱序多版本及 epoch 候选字段一致性、convert 与 desktop-fix 图标路径修复；公共源码及 Nix 构建包均通过，与参数及补全测试共 220 项 |
 | 容器与宿主转发 | 原参数/overlay 回归，加真实 FUSE 持久化、临时层丢弃、双实例复用和卸载清理；真实用户服务的参数及退出码检查 |
 | 真实 bubblewrap namespace | 临时合成 rootfs，实测 Store 本体/兼容数据链接、旧图标绝对路径在 guest 与 `/host` 中解析、host-spawn 解释器及版本入口 |
 | base 初始化入口 | 临时脚本验证解释器、PACKAGE_NAME、失败保留 tarball；已安装的真实 ace-init 在隔离命名空间中完成合成 payload 首次初始化及升级 |
@@ -236,6 +236,10 @@ Spark 只读兼容入口及多版本候选修复使用独立的新构建包验�
 宿主；需要采用这些修复时，由管理员按自己的系统变更流程重新构建并激活。
 本轮禁用清理、Generation 一致性及旧图标路径修复同样仅进行独立构建和隔离
 回归验证，没有切换宿主 module 或重跑前述音视频、认证等交互测试。
+同步 Gitee 上游 `v2.0.3` 后，重新构建并通过上述隔离回归及五种架构的包表达式
+求值。Nix 资源绑定沿用上游的目标目录存在性检查；桌面集成保留上游对缺斜杠
+和重复斜杠图标路径的修复。补充用例覆盖目标目录缺失/存在两种情况、图标修复、
+正确路径保留及符号链接保留；本次未重新部署或运行完整桌面交互测试。
 EGL 初始化不等于硬件加速已验证：旧
 bookworm Mesa 对测试机的 Intel Xe 显卡发出驱动警告，初始化仍然成功。
 本机旧 bookworm base 还缺少 PipeWire 客户端配置与模块，因此录屏通过结果

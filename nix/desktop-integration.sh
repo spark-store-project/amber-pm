@@ -39,6 +39,17 @@ link_tree() {
     done < <(find -L "$source" -type f -print0)
 }
 
+# Match upstream's 2.0.3 repair for desktops produced by older converters.
+# Only mutable package entries are edited; integration links stay links.
+repair_desktop_icon() {
+    local desktop="$1"
+    grep -qE '^Icon=/var/lib/apm/[^/]+/files/core([^/]|//)' "$desktop" || return 0
+    sed -i -E \
+        -e 's|^(Icon=/var/lib/apm/[^/]+/files/core)([^/])|\1/\2|' \
+        -e 's|^(Icon=/var/lib/apm/[^/]+/files/core)/+|\1/|' \
+        "$desktop"
+}
+
 for package in "$APM_STATE_DIR"/*; do
     [ -d "$package/entries" ] || continue
     case "${package##*/}" in apm | apm-conf | apm-compat) continue ;; esac
@@ -47,6 +58,7 @@ for package in "$APM_STATE_DIR"/*; do
     # files. No application executable is launched by these triggers.
     if [ -d "$entries/applications" ]; then
         while IFS= read -r -d '' desktop; do
+            repair_desktop_icon "$desktop"
             grep -q '^X-APM-APPID=' "$desktop" ||
                 printf 'X-APM-APPID=%s\n' "${package##*/}" >> "$desktop"
             grep -q '^X-Deepin-PreUninstall=' "$desktop" ||

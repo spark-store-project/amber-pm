@@ -61,6 +61,34 @@ bash -c "${argv[-1]}"
 printf '%s\0' 'literal $HOME' 'a"b' '' '$(touch should-not-exist)' $'line1\nline2' > "$work/expected.argv"
 cmp "$work/expected.argv" "$APM_TEST_CHILD_ARGV"
 
+# Optional Nix resources follow upstream's target-exists guard: bwrap cannot
+# create missing mount destinations below the guest's root-owned directories.
+for targets in absent present; do
+    if [ "$targets" = present ]; then
+        mkdir -p "$work/guest/usr/local/share/"{icons,fonts,themes} \
+            "$work/guest/usr/share/themes" "$work/guest/etc/fonts"
+    fi
+    env -u SUDO_UID -u PKEXEC_UID PATH="$host_path" \
+        HOME="$work/home" XDG_RUNTIME_DIR="$work/runtime" \
+        chrootEnvPath="$work/guest" APM_PKG_NAME=resource-test \
+        bash "$body/.ace-run-wrapped" true
+    mapfile -d '' -t argv < "$APM_TEST_ARGV"
+    for resource in icons themes; do
+        if [ "$targets" = present ]; then
+            has_args --ro-bind-try "/run/current-system/sw/share/$resource" "/usr/local/share/$resource"
+        elif has_args --ro-bind-try "/run/current-system/sw/share/$resource" "/usr/local/share/$resource" >/dev/null 2>&1; then
+            echo "Optional $resource bind used a missing guest target" >&2
+            exit 1
+        fi
+    done
+    if [ "$targets" = present ]; then
+        has_args --ro-bind-try /etc/fonts /etc/fonts
+    elif has_args --ro-bind-try /etc/fonts /etc/fonts >/dev/null 2>&1; then
+        echo 'Optional font config bind used a missing guest target' >&2
+        exit 1
+    fi
+done
+
 # Replace only the bridge transport with a recorder. Its remaining code,
 # executable paths, environment handling and command arguments are packaged.
 bridge="$body/amber-ce-tools/bin-override/host-spawn"

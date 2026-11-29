@@ -7,7 +7,8 @@
 #   * 麒麟系统: /usr/share/{applications,icons}
 #   * KDE:      /usr/local/share/applications/apm
 #   * 其他:     /usr/local/share/applications
-# 同时清理旧版本（管理环境路径）留下的失效链接。
+# 同时清理旧版本（管理环境路径）留下的失效链接，并修复 2.0.2 版
+# amber-pm-convert 写坏的 Icon 绝对路径。
 # =============================================================================
 
 APM_STATE_DIR="${APM_STATE_DIR:-/var/lib/apm}"
@@ -29,14 +30,14 @@ is_kde_plasma() {
 }
 
 if grep -q "Kylin" /etc/os-release 2>/dev/null; then
-    APP_TARGET_DIR="/usr/share/applications"
-    ICON_TARGET_DIR="/usr/share/icons"
+    APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/share/applications}"
+    ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/share/icons}"
 elif is_kde_plasma; then
-    APP_TARGET_DIR="/usr/local/share/applications/apm"
-    ICON_TARGET_DIR="/usr/local/share/icons"
+    APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/local/share/applications/apm}"
+    ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/local/share/icons}"
 else
-    APP_TARGET_DIR="/usr/local/share/applications"
-    ICON_TARGET_DIR="/usr/local/share/icons"
+    APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/local/share/applications}"
+    ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/local/share/icons}"
 fi
 
 ensure_dir() {
@@ -136,6 +137,39 @@ if ensure_dir "$APM_XDG_DATA_DIR"; then
         _link_apm_data_dir "$_shared_dir" "/usr/share/$_shared_dir"
     done
 fi
+
+# 2.0.2 的 amber-pm-convert 把 "Icon=/" 替换成了 ".../files/core"（少写一个 /），
+# 导致桌面文件里出现宿主上并不存在的路径：
+#   Icon=/var/lib/apm/<包名>/files/coreusr/share/icons/...
+# 这里统一修成 .../files/core/usr/share/icons/...，让已经安装的包在升级 APM
+# 或重新安装后自动恢复图标；顺带把历史遗留的 files/core// 归一成单斜杠。
+_repair_desktop_icon() { # desktop 文件
+    local f="$1"
+    # 只匹配真正有问题的两种写法，正确路径（files/core/...）不做无谓改写
+    grep -qE '^Icon=/var/lib/apm/[^/]+/files/core([^/]|//)' "$f" 2>/dev/null || return 0
+    sed -i -E \
+        -e 's|^(Icon=/var/lib/apm/[^/]+/files/core)([^/])|\1/\2|' \
+        -e 's|^(Icon=/var/lib/apm/[^/]+/files/core)/+|\1/|' \
+        "$f" 2>/dev/null || true
+}
+
+_repair_icon_paths() {
+    local f d
+    # 包内的桌面文件：只用 -type f 过滤，避免 sed -i 把符号链接替换成普通文件
+    while IFS= read -r -d '' f; do
+        _repair_desktop_icon "$f"
+    done < <(find "$APM_STATE_DIR" -path '*/entries/applications/*.desktop' -type f -print0 2>/dev/null)
+    # 桌面环境目录里的真实副本（部分发行版会复制而不是链接）
+    for d in "$APP_TARGET_DIR" /usr/share/applications /usr/local/share/applications; do
+        [ -d "$d" ] || continue
+        while IFS= read -r -d '' f; do
+            _repair_desktop_icon "$f"
+        done < <(find "$d" -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null)
+    done
+    return 0
+}
+
+_repair_icon_paths
 
 for pkgdir in "$APM_STATE_DIR"/*/; do
     [ -d "$pkgdir" ] || continue

@@ -1,6 +1,6 @@
 --- a/src/usr/libexec/apm/apm-install.sh
 +++ b/src/usr/libexec/apm/apm-install.sh
-@@ -236,7 +236,9 @@
+@@ -253,7 +253,9 @@
      fi
  
      log.info "$(apm_t "正在初始化 base 环境 $pkg（解压 rootfs 可能需要几分钟）..." "Initializing base environment $pkg (extracting rootfs may take a few minutes)...")"
@@ -25,16 +25,28 @@
  )
  
  # --- 主机 PipeWire 客户端运行文件（Wayland 屏幕共享需要） ---------------------
-@@ -123,6 +124,9 @@
-     --dev-bind-try /usr/share/icons /usr/local/share/icons
-     --dev-bind-try /usr/share/fonts /usr/local/share/fonts
-     --dev-bind-try /usr/share/themes /usr/share/themes
-+    --ro-bind-try /run/current-system/sw/share/icons /usr/local/share/icons
-+    --ro-bind-try /run/current-system/sw/share/themes /usr/local/share/themes
-+    --ro-bind-try /etc/fonts /etc/fonts
-     --dev-bind-try /home /home
-     --dev-bind-try "$HOME/.apm/${APM_PKG_NAME}/.deepinwine" "$HOME/.deepinwine"
- )
+@@ -112,9 +113,9 @@
+ # /usr/local/share、/usr/share 属于 root，普通用户无法写入，bwrap 会以
+ # "Can't mkdir parents" 直接失败退出，整个应用都打不开（base 升级后空目录被
+ # 清理、或旧包把 /usr/local/share 打成 0700 时都会触发）。
+-_ace_bind_host_resource() { # 主机源 容器目标
++_ace_bind_host_resource() { # 主机源 容器目标 [绑定选项]
+     [ -e "${chrootEnvPath%/}$2" ] || return 0
+-    ACE_BWRAP_BINDS+=(--dev-bind-try "$1" "$2")
++    ACE_BWRAP_BINDS+=("${3:---dev-bind-try}" "$1" "$2")
+ }
+ 
+ ACE_BWRAP_BINDS=(
+@@ -137,6 +138,9 @@
+ _ace_bind_host_resource /usr/share/icons /usr/local/share/icons
+ _ace_bind_host_resource /usr/share/fonts /usr/local/share/fonts
+ _ace_bind_host_resource /usr/share/themes /usr/share/themes
++_ace_bind_host_resource /run/current-system/sw/share/icons /usr/local/share/icons --ro-bind-try
++_ace_bind_host_resource /run/current-system/sw/share/themes /usr/local/share/themes --ro-bind-try
++_ace_bind_host_resource /etc/fonts /etc/fonts --ro-bind-try
+ 
+ if [ "${APM_USE_SANDBOX:-0}" = "1" ]; then
+     ACE_BWRAP_BINDS+=(--dev-bind-try "$HOME/.apm/${APM_PKG_NAME}/" "$HOME/")
 --- a/src/var/lib/apm/apm/files/ace-run-lib.sh
 +++ b/src/var/lib/apm/apm/files/ace-run-lib.sh
 @@ -74,18 +74,15 @@

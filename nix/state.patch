@@ -43,7 +43,7 @@
  
  # 当前登录/所有用户的家目录（卸载时清理 ~/.apm/<包名>）
  apm_home_dirs() {
-@@ -268,6 +279,7 @@
+@@ -287,6 +298,7 @@
          [ -n "$f" ] || continue
          grep -Fxq -- "$f" "$new_list" 2>/dev/null && continue
          grep -Fxq -- "$f" "$other" 2>/dev/null && continue
@@ -51,7 +51,7 @@
          rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
      done < "$old_list"
      rm -f -- "$old_list" "$other"
-@@ -289,6 +301,14 @@
+@@ -301,6 +313,14 @@
  apm_install_deb() {
      local deb="$1" pkg="$2" auto="${3:-0}" mode="${4:-install}"
      local force_outside="${5:-0}"
@@ -66,7 +66,7 @@
  
      [ -f "$deb" ] || {
          log.error "$(apm_t "deb 不存在: $deb" "deb not found: $deb")"
-@@ -319,6 +339,18 @@
+@@ -331,6 +351,18 @@
          log.error "$(apm_t "$pkg: deb 解包失败" "$pkg: failed to unpack deb")"
          return 1
      }
@@ -85,7 +85,7 @@
  
      if [ -n "$violations" ]; then
          if [ "$force_outside" != "1" ]; then
-@@ -694,6 +726,12 @@
+@@ -704,6 +736,12 @@
  
  apm_remove_pkg() { # 包名 [force]
      local pkg="$1" force="${2:-0}"
@@ -98,7 +98,7 @@
      apm_db_installed "$pkg" || {
          log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$pkg")"
          return 1
-@@ -735,6 +773,7 @@
+@@ -745,6 +783,7 @@
          # 一次 awk 建共享文件表，避免对每个文件 grep 整个 other 列表
          awk 'NR==FNR { seen[$0]=1; next } !($0 in seen)' "$other" "$outside" |
              while IFS= read -r f; do
@@ -106,7 +106,7 @@
                  rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
              done
          rm -f -- "$other"
-@@ -1251,6 +1290,7 @@
+@@ -1261,6 +1300,7 @@
      # 为所有带 rootfs 的包配置 NVIDIA 驱动
      local d
      for d in "$APM_STATE_DIR"/*/files/ace-env; do
