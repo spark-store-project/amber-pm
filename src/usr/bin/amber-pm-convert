@@ -689,8 +689,9 @@ process_desktop_file() {
         local icon_path
         icon_path="$(sed -n 's/^Icon=//p' "$desktop_file" | head -n 1)"
         if _icon_in_package "$icon_path"; then
-            # 注意不要多写一个 /：原路径自带开头的 /
-            sed -i "s|^Icon=/|Icon=/var/lib/apm/$pkgname/files/core|" "$desktop_file"
+            # 替换的是 "Icon=/" 里的斜杠，所以 files/core 后面必须补回 /，
+            # 否则会得到 .../files/coreusr/... 这种不存在的路径。
+            sed -i "s|^Icon=/|Icon=/var/lib/apm/$pkgname/files/core/|" "$desktop_file"
         else
             log.debug "Icon 不在包内，保留原始路径: $icon_path"
         fi

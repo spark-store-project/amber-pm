@@ -574,5 +574,83 @@ run_apm update >/dev/null
 out="$(run_apm install -y broken-dep)"
 assert_contains "无法满足依赖时给出明确错误" "$out" "无法满足依赖"
 
+# ===========================================================================
+# 13. convert 生成的 Icon 路径 + desktop-fix 修复历史坏路径
+# ===========================================================================
+# 从 amber-pm-convert 里抽出桌面文件处理函数，模拟一次转换，防止 "files/core"
+# 后面漏掉斜杠生成 .../files/coreusr/... 这种宿主上不存在的路径。
+convert_fns="$WORK/convert-icon-fns.sh"
+awk '/^_icon_in_package\(\)/{p=1} /^# 4\. 如果有 DEB 文件/{p=0} p' \
+    "$REPO_ROOT/src/usr/bin/amber-pm-convert" > "$convert_fns"
+CONVWORK="$WORK/convert-icon"
+rm -rf "$CONVWORK"
+mkdir -p "$CONVWORK/extract/usr/share/applications" \
+         "$CONVWORK/extract/usr/share/icons/hicolor/512x512/apps"
+printf 'png\n' > "$CONVWORK/extract/usr/share/icons/hicolor/512x512/apps/qq.png"
+cat > "$CONVWORK/extract/usr/share/applications/qq.desktop" <<'EOF'
+[Desktop Entry]
+Name=QQ
+Exec=/opt/QQ/qq %U
+Icon=/usr/share/icons/hicolor/512x512/apps/qq.png
+EOF
+(
+    . "$convert_fns"
+    is_nixos() { return 1; }
+    log.debug() { :; }
+    log.info() { :; }
+    log.warn() { :; }
+    EXTRACT_DIR="$CONVWORK/extract"
+    ORIG_PKGNAME=linuxqq
+    process_desktop_file "$CONVWORK/extract/usr/share/applications/qq.desktop" linuxqq
+)
+assert_eq "convert 改写 Icon 时保留 files/core 后的斜杠" \
+    "/var/lib/apm/linuxqq/files/core/usr/share/icons/hicolor/512x512/apps/qq.png" \
+    "$(sed -n 's/^Icon=//p' "$CONVWORK/extract/usr/share/applications/qq.desktop" | head -n 1)"
+assert_eq "convert 仍为 Exec 添加 apm run 前缀" \
+    "apm run linuxqq /opt/QQ/qq %U" \
+    "$(sed -n 's/^Exec=//p' "$CONVWORK/extract/usr/share/applications/qq.desktop" | head -n 1)"
+
+# desktop-fix 要能修复 2.0.2 已经装坏的路径，且不动正确路径/系统图标。
+FIXROOT="$WORK/desktop-fix"
+rm -rf "$FIXROOT"
+FAKE_APM="$FIXROOT/var/lib/apm"
+mkdir -p "$FAKE_APM/fake-app/entries/applications" "$FIXROOT/apps" "$FIXROOT/icons"
+cat > "$FAKE_APM/fake-app/entries/applications/broken.desktop" <<'EOF'
+[Desktop Entry]
+Name=Broken
+Icon=/var/lib/apm/fake-app/files/coreusr/share/icons/hicolor/512x512/apps/qq.png
+EOF
+cat > "$FAKE_APM/fake-app/entries/applications/double.desktop" <<'EOF'
+[Desktop Entry]
+Name=Double
+Icon=/var/lib/apm/fake-app/files/core//usr/share/icons/hicolor/512x512/apps/qq.png
+EOF
+cat > "$FAKE_APM/fake-app/entries/applications/good.desktop" <<'EOF'
+[Desktop Entry]
+Name=Good
+Icon=/var/lib/apm/fake-app/files/core/usr/share/icons/hicolor/512x512/apps/qq.png
+EOF
+cat > "$FAKE_APM/fake-app/entries/applications/host.desktop" <<'EOF'
+[Desktop Entry]
+Name=Host
+Icon=/usr/share/icons/hicolor/512x512/apps/qq.png
+EOF
+for _pass in 1 2; do
+    APM_STATE_DIR="$FAKE_APM" APP_TARGET_DIR="$FIXROOT/apps" ICON_TARGET_DIR="$FIXROOT/icons" \
+        bash "$REPO_ROOT/src/usr/bin/amber-pm-desktop-fix" >/dev/null 2>&1 || true
+done
+assert_eq "desktop-fix 修复 files/core 缺斜杠的 Icon" \
+    "Icon=/var/lib/apm/fake-app/files/core/usr/share/icons/hicolor/512x512/apps/qq.png" \
+    "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/broken.desktop")"
+assert_eq "desktop-fix 把 files/core// 归一成单斜杠" \
+    "Icon=/var/lib/apm/fake-app/files/core/usr/share/icons/hicolor/512x512/apps/qq.png" \
+    "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/double.desktop")"
+assert_eq "desktop-fix 不改动正确的 files/core/ 路径" \
+    "Icon=/var/lib/apm/fake-app/files/core/usr/share/icons/hicolor/512x512/apps/qq.png" \
+    "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/good.desktop")"
+assert_eq "desktop-fix 不改动系统图标路径" \
+    "Icon=/usr/share/icons/hicolor/512x512/apps/qq.png" \
+    "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/host.desktop")"
+
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]
