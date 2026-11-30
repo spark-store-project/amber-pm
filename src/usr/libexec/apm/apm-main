@@ -77,7 +77,7 @@ Usage:
   $SCRIPT_NAME [COMMAND] [OPTIONS] [PACKAGES...]
 
 Commands:
-  install <pkg>...        Install packages (also accepts local .deb paths)
+  install <pkg>[=<ver>]...  Install packages (also accepts local .deb paths)
   reinstall <pkg>...      Reinstall packages
   remove <pkg>...         Remove packages (removes packages depending on them too, after confirmation)
   autoremove [<pkg>...]   Remove no-longer-needed dependencies (optionally with extra packages)

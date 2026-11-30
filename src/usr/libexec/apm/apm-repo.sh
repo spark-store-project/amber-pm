@@ -344,16 +344,23 @@ apm_repo_has_pkg() {
     } END { exit found ? 0 : 1 }' "$APM_PACKAGES_FILE"
 }
 
-# 取字段值（自动拼接续行）
-apm_repo_field() { # pkg field
+# 取字段值（自动拼接续行）；给出 version 时只匹配该版本的 stanza
+apm_repo_field() { # pkg field [version]
+    local pkg="$1" field="$2" want="${3:-}"
     [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 1
-    awk -v p="$1" -v f="$2" '
+    awk -v p="$pkg" -v f="$field" -v want="$want" '
         BEGIN { RS = ""; FS = "\n" }
         {
             name = ""
-            for (i = 1; i <= NF; i++) if ($i ~ /^Package: /) name = substr($i, 10)
+            ver = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^Package: /) name = substr($i, 10)
+                else if ($i ~ /^Version: /) ver = substr($i, 10)
+            }
             if (name != p) next
+            if (want != "" && ver != want) next
             started = 0
+            val = ""
             for (i = 1; i <= NF; i++) {
                 if ($i ~ ("^" f ": ")) {
                     val = substr($i, length(f) + 3)
@@ -373,17 +380,43 @@ apm_repo_field() { # pkg field
         }' "$APM_PACKAGES_FILE"
 }
 
-apm_repo_version() { apm_repo_field "$1" Version; }
-apm_repo_depends() { apm_repo_field "$1" Depends; }
-apm_repo_arch() { apm_repo_field "$1" Architecture; }
-apm_repo_filename() { apm_repo_field "$1" Filename; }
-apm_repo_sha256() { apm_repo_field "$1" SHA256; }
-apm_repo_size() { apm_repo_field "$1" Size; }
-apm_repo_description() { apm_repo_field "$1" Description; }
+# 某包在索引中是否存在指定版本
+apm_repo_has_pkg_version() { # pkg version
+    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 1
+    awk -v p="$1" -v v="$2" 'BEGIN{RS="";FS="\n"} {
+        name = ""; ver = ""
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^Package: /) name = substr($i, 10)
+            else if ($i ~ /^Version: /) ver = substr($i, 10)
+        }
+        if (name == p && ver == v) found = 1
+    } END { exit found ? 0 : 1 }' "$APM_PACKAGES_FILE"
+}
 
-apm_repo_pkg_url() { # pkg
+# 索引中某包的全部版本（每行一个，保持索引顺序）
+apm_repo_versions() { # pkg
+    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 0
+    awk -v p="$1" 'BEGIN{RS="";FS="\n"} {
+        name = ""; ver = ""
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^Package: /) name = substr($i, 10)
+            else if ($i ~ /^Version: /) ver = substr($i, 10)
+        }
+        if (name == p && ver != "") print ver
+    }' "$APM_PACKAGES_FILE"
+}
+
+apm_repo_version() { apm_repo_field "$1" Version "${2:-}"; }
+apm_repo_depends() { apm_repo_field "$1" Depends "${2:-}"; }
+apm_repo_arch() { apm_repo_field "$1" Architecture "${2:-}"; }
+apm_repo_filename() { apm_repo_field "$1" Filename "${2:-}"; }
+apm_repo_sha256() { apm_repo_field "$1" SHA256 "${2:-}"; }
+apm_repo_size() { apm_repo_field "$1" Size "${2:-}"; }
+apm_repo_description() { apm_repo_field "$1" Description "${2:-}"; }
+
+apm_repo_pkg_url() { # pkg [version]
     local fn
-    fn="$(apm_repo_filename "$1")"
+    fn="$(apm_repo_filename "$1" "${2:-}")"
     [ -n "$fn" ] || return 1
     fn="${fn#./}"
     printf '%s/%s\n' "$(apm_repo_url)" "$fn"
@@ -439,4 +472,4 @@ apm_repo_meta_value() { # key
     awk -F'=' -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$APM_REPO_META"
 }
 
-apm_repo_size_human() { apm_human_size "$(apm_repo_size "$1")"; }
+apm_repo_size_human() { apm_human_size "$(apm_repo_size "$1" "${2:-}")"; }
