@@ -207,12 +207,18 @@ apm_fetch_deb() { # 包名 [版本] -> 本地 deb 路径
     if ! _apm_dl_progress_enabled; then
         log.info "下载 $pkg ($(apm_repo_size_human "$pkg" "$want"))"
     fi
-    local url
+    local url dl_rc
     url="$(apm_repo_pkg_url "$pkg" "$want")"
-    apm_download_one "$url" "$dest" "$pkg" "$(apm_repo_size "$pkg" "$want")" || {
-        log.error "$(apm_t "下载失败: $url" "Download failed: $url")"
+    apm_download_one "$url" "$dest" "$pkg" "$(apm_repo_size "$pkg" "$want")"
+    dl_rc=$?
+    if [ "$dl_rc" -ne 0 ]; then
+        if [ "$dl_rc" -eq 130 ]; then
+            log.warn "$(apm_t "下载已被中断: $pkg" "Download interrupted: $pkg")"
+            return 130
+        fi
+        log.error "$(apm_t "下载失败: $url（源: ${APM_DL_SOURCES:-未知}）" "Download failed: $url (sources: ${APM_DL_SOURCES:-unknown})")"
         return 1
-    }
+    fi
     if [ -n "$sha" ]; then
         local actual
         actual="$(sha256sum "$dest" | cut -d' ' -f1)"
@@ -223,6 +229,54 @@ apm_fetch_deb() { # 包名 [版本] -> 本地 deb 路径
         fi
     fi
     printf '%s\n' "$dest"
+}
+
+# ---------------------------------------------------------------------------
+# 整批下载的整体进度（让进度条反映全部软件包，而不是只看当前文件）
+# ---------------------------------------------------------------------------
+apm_dl_plan_init() { # 包名...
+    local p fn dest size total=0
+    for p in "$@"; do
+        # 已是最新版本且有缓存的不算进下载总量
+        if apm_db_installed "$p" && [ "${APM_REINSTALL:-0}" != "1" ]; then
+            local cur nxt
+            cur="$(apm_db_version "$p")"
+            nxt="$(_apm_target_version "$p")"
+            [ -n "$nxt" ] && [ "$(apm_vercmp "$cur" "$nxt")" = "0" ] && continue
+        fi
+        fn="$(apm_repo_filename "$p" "${_APM_PIN_VERSION[$p]:-}")"
+        [ -n "$fn" ] || continue
+        dest="$APM_CACHE_DIR/$(basename "$fn")"
+        [ -s "$dest" ] && continue
+        size="$(apm_repo_size "$p" "${_APM_PIN_VERSION[$p]:-}")"
+        case "$size" in '' | *[!0-9]*) size=0 ;; esac
+        total=$((total + size))
+    done
+    APM_DL_PLAN_TOTAL="$total"
+    APM_DL_PLAN_DONE=0
+    APM_DL_LAST_PCT=0
+}
+
+# 记一次下载完成的字节数。apm_fetch_deb 跑在子 shell 里，必须由调用方累加。
+apm_dl_plan_account() { # deb 路径
+    [ "${APM_DL_PLAN_TOTAL:-0}" -gt 0 ] || return 0
+    local size
+    size="$(_apm_dl_file_size "$1")"
+    case "$size" in '' | *[!0-9]*) size=0 ;; esac
+    APM_DL_PLAN_DONE=$((APM_DL_PLAN_DONE + size))
+}
+
+# 下载一个包并记入整体进度，路径放在 _APM_DEB_PATH（中断时返回 130）
+_apm_fetch_deb_tracked() { # 包名 [版本]
+    local out rc
+    out="$(apm_fetch_deb "$1" "${2:-}")"
+    rc=$?
+    _APM_DEB_PATH=""
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+        _APM_DEB_PATH="$out"
+        apm_dl_plan_account "$out"
+    fi
+    return "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -438,8 +492,11 @@ apm_install_one_target() { # 包名 auto
         if [ "$inst" = "0" ]; then
             if [ "${APM_REINSTALL:-0}" = "1" ]; then
                 log.info "$(printf "$(apm_tk install.reinstalling "%s: 重新安装 %s" "%s: reinstalling %s")" "$pkg" "$version")"
-                local deb
-                deb="$(apm_fetch_deb "$pkg" "$fetch_ver")" || return 1
+                local deb f_rc
+                _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+                f_rc=$?
+                [ "$f_rc" -eq 0 ] || return "$f_rc"
+                deb="$_APM_DEB_PATH"
                 apm_install_deb "$deb" "$pkg" "$auto" reinstall "$APM_FORCE_OUTSIDE"
                 return $?
             fi
@@ -455,12 +512,18 @@ apm_install_one_target() { # 包名 auto
         else
             log.info "$(printf "$(apm_tk install.upgrading "%s: 升级 %s -> %s" "%s: upgrading %s -> %s")" "$pkg" "$inst_version" "$version")"
         fi
-        local deb
-        deb="$(apm_fetch_deb "$pkg" "$fetch_ver")" || return 1
+        local deb f_rc
+        _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+        f_rc=$?
+        [ "$f_rc" -eq 0 ] || return "$f_rc"
+        deb="$_APM_DEB_PATH"
         apm_install_deb "$deb" "$pkg" "$auto" upgrade "$APM_FORCE_OUTSIDE"
     else
-        local deb
-        deb="$(apm_fetch_deb "$pkg" "$fetch_ver")" || return 1
+        local deb f_rc
+        _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+        f_rc=$?
+        [ "$f_rc" -eq 0 ] || return "$f_rc"
+        deb="$_APM_DEB_PATH"
         apm_install_deb "$deb" "$pkg" "$auto" install "$APM_FORCE_OUTSIDE"
     fi
 }
@@ -650,10 +713,21 @@ apm_cmd_install() {
         APM_FORCE_OUTSIDE="$force_outside"
         APM_DL_TASK_TOTAL="$plan_total"
         [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
+        # 先算好整批要下载多少字节，进度条才能显示整体进度
+        apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
+        APM_DL_INDEX_PRESET=1
+        APM_DL_TASK_INDEX=0
         for p in "${_APM_RESOLVE_ORDER[@]}"; do
-            local p_auto=1
+            local p_auto=1 p_rc=0
+            APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
             [ "${_APM_RESOLVE_EXPLICIT[$p]:-0}" = "1" ] && p_auto="$auto"
-            apm_install_one_target "$p" "$p_auto" || any_failed=1
+            apm_install_one_target "$p" "$p_auto"
+            p_rc=$?
+            if [ "$p_rc" -eq 130 ]; then
+                log.warn "$(apm_t "安装已被中断" "Installation interrupted")"
+                return 130
+            fi
+            [ "$p_rc" -ne 0 ] && any_failed=1
         done
     fi
 
@@ -1002,8 +1076,21 @@ apm_cmd_upgrade() {
 
     apm_resolve_targets "${targets[@]}" || return 1
     local any_failed=0
+    APM_DL_TASK_TOTAL="${#_APM_RESOLVE_ORDER[@]}"
+    [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
+    apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
+    APM_DL_INDEX_PRESET=1
+    APM_DL_TASK_INDEX=0
     for p in "${_APM_RESOLVE_ORDER[@]}"; do
-        apm_install_one_target "$p" 1 || any_failed=1
+        local up_rc=0
+        APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
+        apm_install_one_target "$p" 1
+        up_rc=$?
+        if [ "$up_rc" -eq 130 ]; then
+            log.warn "$(apm_t "升级已被中断" "Upgrade interrupted")"
+            return 130
+        fi
+        [ "$up_rc" -ne 0 ] && any_failed=1
     done
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
@@ -1258,9 +1345,13 @@ apm_cmd_download() {
 
     APM_DL_TASK_TOTAL="${#packages[@]}"
     [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
-    local p
+    apm_dl_plan_init "${packages[@]}"
+    APM_DL_INDEX_PRESET=1
+    APM_DL_TASK_INDEX=0
+    local p dl_rc
     for p in "${packages[@]}"; do
         local fn dest url
+        APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
         fn="$(apm_repo_filename "$p")"
         [ -n "$fn" ] || {
             log.error "$(apm_t "仓库里没有 $p" "Package not found in repository: $p")"
@@ -1279,7 +1370,10 @@ apm_cmd_download() {
         if ! _apm_dl_progress_enabled; then
             log.info "$(apm_t "下载 $p -> $dest" "Downloading $p -> $dest")"
         fi
-        apm_download_one "$url" "$dest" "$p" "$(apm_repo_size "$p")" || return 1
+        apm_download_one "$url" "$dest" "$p" "$(apm_repo_size "$p")"
+        dl_rc=$?
+        [ "$dl_rc" -eq 0 ] || return "$dl_rc"
+        apm_dl_plan_account "$dest"
     done
 }
 

@@ -52,6 +52,10 @@ APM_PIECEALGO=default
 APM_MAXRETRY=2
 APM_MAXNUM=5
 APM_MAXCONPERSRV=1
+# 无数据超时/连接超时：默认值与星火 apt-fast.conf 里 _DOWNLOADER 的一致，
+# 配置里改了多少秒，这里就跟着用多少秒（见 _apm_aptss_conf_parse）。
+APM_DL_TIMEOUT="${APM_DL_TIMEOUT:-40}"
+APM_CONNECT_TIMEOUT="${APM_CONNECT_TIMEOUT:-30}"
 
 # ---------------------------------------------------------------------------
 # 多语言
@@ -427,6 +431,13 @@ apm_vercmp_gt() { [ "$(apm_vercmp "$1" "$2")" -gt 0 ]; }
 APM_DL_TASK_INDEX=0
 APM_DL_TASK_TOTAL=1
 APM_DL_ACTIVE=0
+# 整批任务的下载总量（字节）与已完成量，由调用方在下载前初始化。
+# 有这两个值时进度条显示"整体进度"，而不是只看当前文件（否则每换一个文件就归零）。
+APM_DL_PLAN_TOTAL=0
+APM_DL_PLAN_DONE=0
+APM_DL_LAST_PCT=0
+# 单次下载涉及的源主机，便于报告"源连不上"
+APM_DL_SOURCES=""
 
 _apm_dl_progress_enabled() {
     [ "${APM_NO_PROGRESS:-0}" = "1" ] && return 1
@@ -466,24 +477,43 @@ _apm_dl_render() { # label got total servers conns done [speed]
     local cols max_len bar_width=0
     case "$got" in '' | *[!0-9]*) got=0 ;; esac
     case "$total" in '' | *[!0-9]*) total=0 ;; esac
-    if [ "$total" -gt 0 ]; then
-        pct=$((got * 100 / total))
-        [ "$pct" -gt 100 ] && pct=100
-    fi
 
+    # 先用"当前文件"的字节差算速度，避免换文件时整体字节跳变导致速度异常
     if [ -n "$speed_override" ]; then
         case "$speed_override" in '' | *[!0-9]*) speed_override=0 ;; esac
         speed="$speed_override"
     else
         now="$(_apm_dl_now_ms)"
-        dt=$((now - ${APM_DL_LAST_MS:-$now}))
-        db=$((got - ${APM_DL_LAST_BYTES:-0}))
-        if [ "$dt" -gt 0 ] && [ "$db" -gt 0 ]; then
-            speed=$((db * 1000 / dt))
+        # 换文件后第一次渲染没有上一点，直接记下来，避免出现几 MB/s 的假速度
+        if [ -z "${APM_DL_LAST_BYTES:-}" ]; then
+            speed=0
+        else
+            dt=$((now - ${APM_DL_LAST_MS:-$now}))
+            db=$((got - ${APM_DL_LAST_BYTES:-0}))
+            if [ "$dt" -gt 0 ] && [ "$db" -gt 0 ]; then
+                speed=$((db * 1000 / dt))
+            fi
         fi
         APM_DL_LAST_MS="$now"
         APM_DL_LAST_BYTES="$got"
     fi
+
+    # 有整批任务总量时，进度条与百分比改成整体进度
+    local plan_total="${APM_DL_PLAN_TOTAL:-0}"
+    case "$plan_total" in '' | *[!0-9]*) plan_total=0 ;; esac
+    if [ "$plan_total" -gt 0 ]; then
+        local plan_done="${APM_DL_PLAN_DONE:-0}"
+        case "$plan_done" in '' | *[!0-9]*) plan_done=0 ;; esac
+        got=$((got + plan_done))
+        total="$plan_total"
+        [ "$got" -gt "$total" ] && got="$total"
+    fi
+    if [ "$total" -gt 0 ]; then
+        pct=$((got * 100 / total))
+        [ "$pct" -gt 100 ] && pct=100
+        [ "$pct" -lt "${APM_DL_LAST_PCT:-0}" ] && pct="${APM_DL_LAST_PCT:-0}"
+    fi
+    APM_DL_LAST_PCT="$pct"
 
     local got_h total_h speed_h sizes
     got_h="$(apm_human_size "$got")"
@@ -567,11 +597,13 @@ _apm_dl_progress_begin() { # label total servers conns [noinc]
     APM_DL_TOTAL="$2"
     APM_DL_SERVERS="$3"
     APM_DL_CONNS="$4"
-    if [ "${5:-0}" != "1" ]; then
+    # 调用方（安装/升级/下载的主循环）在父 shell 里预先设定序号时不要重复自增，
+    # 否则每个包都会显示 [1/N]
+    if [ "${5:-0}" != "1" ] && [ "${APM_DL_INDEX_PRESET:-0}" != "1" ]; then
         APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
     fi
     [ "${APM_DL_TASK_TOTAL:-0}" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
-    APM_DL_LAST_BYTES=0
+    APM_DL_LAST_BYTES=""
     APM_DL_LAST_MS="$(_apm_dl_now_ms)"
     APM_DL_ACTIVE=1
     if _apm_dl_progress_enabled; then
@@ -611,7 +643,9 @@ _apm_curl_download_worker() { # dest url...
     shift
     for u in "$@"; do
         rm -f -- "${dest}.part"
-        if curl -fL --retry "${APM_MAXRETRY:-2}" --connect-timeout 30 --max-time 0 \
+        # --speed-limit/--speed-time：多久没有速度就放弃，源挂住时不会一直卡着
+        if curl -fL --retry "${APM_MAXRETRY:-2}" --connect-timeout "${APM_CONNECT_TIMEOUT:-30}" \
+            --speed-limit 1024 --speed-time "${APM_DL_TIMEOUT:-40}" --max-time 0 \
             --silent --show-error -o "${dest}.part" "$u"; then
             return 0
         fi
@@ -647,7 +681,119 @@ _apm_aria2_rpc() { # port secret method extra_params
         "http://127.0.0.1:$port/jsonrpc"
 }
 
+# 启动 aria2c RPC 守护进程。
+# 端口是随机挑的，可能与同时运行的 aptss / 另一个 apm 撞车，所以：
+#   - 启动后用带 token 的 getVersion 校验，只有返回 result 的才是我们自己的实例；
+#   - 校验失败就换端口重试，绝不会把别人的 RPC 当成自己的。
+# 成功时设置 _APM_RPC_PORT / _APM_RPC_SECRET / _APM_RPC_PID
+_apm_aria2_start_rpc() {
+    local attempt port secret i resp
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+        port="$(_apm_free_port)"
+        secret="apm${RANDOM}${RANDOM}$$${attempt}"
+        aria2c --no-conf --enable-rpc=true --rpc-listen-all=false \
+            --rpc-listen-port="$port" --rpc-secret="$secret" \
+            --max-concurrent-downloads=1 --summary-interval=0 \
+            --console-log-level=error --file-allocation=none \
+            --log="${_APM_ARIA2_LOG:-/dev/null}" --log-level=warn \
+            >/dev/null 2>>"${_APM_RPC_LOG:-/dev/null}" &
+        _APM_RPC_PID=$!
+        _APM_RPC_PORT="$port"
+        _APM_RPC_SECRET="$secret"
+        for i in $(seq 1 50); do
+            resp="$(_apm_aria2_rpc "$port" "$secret" aria2.getVersion "")"
+            case "$resp" in
+                *'"result"'*) return 0 ;;
+            esac
+            kill -0 "$_APM_RPC_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        _apm_aria2_stop_rpc
+    done
+    return 1
+}
+
+# 停止 RPC 守护进程，退出码留在 _APM_RPC_RC（>128 表示被信号打断）
+_apm_aria2_stop_rpc() {
+    [ -n "${_APM_RPC_PID:-}" ] || return 0
+    local i
+    kill -TERM "$_APM_RPC_PID" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$_APM_RPC_PID" 2>/dev/null || break
+        sleep 0.05
+    done
+    kill -KILL "$_APM_RPC_PID" 2>/dev/null || true
+    wait "$_APM_RPC_PID" 2>/dev/null
+    _APM_RPC_RC=$?
+    _APM_RPC_PID=""
+}
+
+# 一组下载 URL 里的源主机（去重，诊断提示用）
+_apm_dl_url_hosts() {
+    local u h hosts=""
+    for u in "$@"; do
+        [ -n "$u" ] || continue
+        h="${u#*://}"
+        h="${h%%/*}"
+        [ -n "$h" ] || continue
+        case ", $hosts," in *", $h,"*) continue ;; esac
+        hosts="${hosts:+$hosts, }$h"
+    done
+    printf '%s' "$hosts"
+}
+
 # ---------------------------------------------------------------------------
+# aria2 只在 --log 指定的文件里记录"某个 URI 失败"（console 日志不输出），例如：
+#   [ERROR] ... Download aborted. URI=http://host/path
+#   Exception: ... errorCode=1 创建连接失败，原因：连接被拒绝
+# 即使其它源还能继续下载，也把失败过的源提示出来，方便排查服务器问题。
+_APM_ARIA2_LOG_OFFSET=0
+_APM_MIRROR_REPORTED=" "
+
+_apm_scan_aria2_log() { # 日志文件
+    local f="$1"
+    [ -n "$f" ] && [ -f "$f" ] || return 0
+    local size out host reason
+    size="$(wc -c < "$f" 2>/dev/null)" || return 0
+    case "$size" in '' | *[!0-9]*) return 0 ;; esac
+    [ "$size" -le "$_APM_ARIA2_LOG_OFFSET" ] && return 0
+    out="$(
+        tail -c "+$((_APM_ARIA2_LOG_OFFSET + 1))" "$f" 2>/dev/null | awk '
+            function hostof(u,   h) {
+                sub(/^[A-Za-z+.-]+:\/\//, "", u)
+                sub(/\/.*$/, "", u)
+                sub(/[ \t].*$/, "", u)
+                return u
+            }
+            /URI=/ {
+                line = $0
+                if (line !~ /\[(ERROR|WARN)\]/ && line !~ /errorCode/) next
+                u = line
+                sub(/.*URI=/, "", u)
+                host = hostof(u)
+                if (host == "") next
+                if (best[host] == "") best[host] = "连接中断"
+            }
+            /Exception:|errorCode=/ {
+                if (host == "") next
+                r = $0
+                sub(/.*errorCode=[0-9]+[ \t]*/, "", r)
+                sub(/^[ \t]+|[ \t]+$/, "", r)
+                sub(/\r$/, "", r)
+                if (r != "") best[host] = r
+            }
+            END { for (h in best) printf "%s\t%s\n", h, best[h] }
+        '
+    )"
+    _APM_ARIA2_LOG_OFFSET="$size"
+    while IFS=$'\t' read -r host reason; do
+        [ -n "$host" ] || continue
+        case "$_APM_MIRROR_REPORTED" in *" $host "*) continue ;; esac
+        _APM_MIRROR_REPORTED="$_APM_MIRROR_REPORTED$host "
+        log.warn "$(apm_t "源连接失败: $host（${reason:-未知原因}），其它源仍会继续下载" "Source failed: $host (${reason:-unknown}); other mirrors will continue")"
+    done <<< "$out"
+}
+
 # 下载：优先 aria2c（RPC 读取真实进度），否则 curl
 # ---------------------------------------------------------------------------
 apm_download_one() { # url dest [label] [total]
@@ -667,6 +813,7 @@ apm_download_one() { # url dest [label] [total]
     fi
     local servers="${#urls[@]}"
 
+
     if [ "$APM_DOWNLOAD_ENGINE" != "curl" ] && command -v aria2c >/dev/null 2>&1; then
         local split="${APM_SPLITCON:-8}"
         local maxconn="${APM_MAXCONPERSRV:-1}"
@@ -678,26 +825,23 @@ apm_download_one() { # url dest [label] [total]
             maxconn="$split"
         fi
 
-        local rpc_port rpc_secret rpc_pid gid resp
+        local rpc_port rpc_secret gid resp
         local comp total_len speed conns num_servers status rpc_ok=0 i
         log="$(mktemp "${TMPDIR:-/tmp}/apm-aria2.XXXXXX" 2>/dev/null || echo /dev/null)"
-        rpc_port="$(_apm_free_port)"
-        rpc_secret="apm${RANDOM}${RANDOM}$$"
-        aria2c --no-conf --enable-rpc=true --rpc-listen-all=false \
-            --rpc-listen-port="$rpc_port" --rpc-secret="$rpc_secret" \
-            --max-concurrent-downloads=1 --summary-interval=0 \
-            --console-log-level=error --file-allocation=none \
-            >/dev/null 2>>"$log" &
-        rpc_pid=$!
-
-        for i in $(seq 1 50); do
-            if resp="$(_apm_aria2_rpc "$rpc_port" "$rpc_secret" aria2.getVersion "")"; then
-                rpc_ok=1
-                break
-            fi
-            kill -0 "$rpc_pid" 2>/dev/null || break
-            sleep 0.1
-        done
+        # aria2 自己的日志（记录失败的具体源），与进程 stderr 分开
+        _APM_ARIA2_LOG="${log}.aria2"
+        _APM_ARIA2_LOG_OFFSET=0
+        _APM_MIRROR_REPORTED=" "
+        # 端口冲突时 _apm_aria2_start_rpc 会自动换端口重试
+        _APM_RPC_LOG="$log"
+        if _apm_aria2_start_rpc; then
+            rpc_ok=1
+            rpc_port="$_APM_RPC_PORT"
+            rpc_secret="$_APM_RPC_SECRET"
+        fi
+        local sources
+        sources="$(_apm_dl_url_hosts "${urls[@]}")"
+        APM_DL_SOURCES="$sources"
 
         if [ "$rpc_ok" = "1" ]; then
             local urls_json="" u
@@ -710,20 +854,21 @@ apm_download_one() { # url dest [label] [total]
             out_e="$(_apm_json_escape "$base")"
             ua_e="$(_apm_json_escape "aptss/4.x apm/${APM_VERSION:-2}")"
             local opts
-            opts="{\"dir\":\"$dir_e\",\"out\":\"$out_e\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
+            opts="{\"dir\":\"$dir_e\",\"out\":\"$out_e\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"connect-timeout\":\"${APM_CONNECT_TIMEOUT:-30}\",\"timeout\":\"${APM_DL_TIMEOUT:-40}\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
             resp="$(_apm_aria2_rpc "$rpc_port" "$rpc_secret" aria2.addUri ",[$urls_json],$opts")"
             gid="$(_apm_json_field "$resp" result)"
         fi
 
         if [ "$rpc_ok" != "1" ] || [ -z "$gid" ]; then
-            kill "$rpc_pid" 2>/dev/null || true
-            wait "$rpc_pid" 2>/dev/null || true
-            [ "$log" != "/dev/null" ] && rm -f -- "$log"
+            _apm_aria2_stop_rpc
+            [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
             log.warn "$(apm_t "aria2 RPC 初始化失败，改用 curl 下载: ${err:-未知错误}" "aria2 RPC initialization failed; falling back to curl: ${err:-unknown error}")"
         else
             _apm_dl_progress_begin "$label" "$total" "$servers" "$maxconn"
             started=1
-            local finished=0 progress_closed=0
+            local finished=0 progress_closed=0 stall_start=0 stall_last_warn=0
+            local stall_since="" last_comp="" abandoned=0 now_s
+            local job_stall_timeout=$(( ${APM_DL_TIMEOUT:-40} * (${APM_MAXRETRY:-2} + 1) + 10 ))
             while :; do
                 resp="$(_apm_aria2_rpc "$rpc_port" "$rpc_secret" aria2.tellStatus ",\"$gid\",[\"completedLength\",\"totalLength\",\"downloadSpeed\",\"connections\",\"numServers\",\"status\",\"errorMessage\"]")" || break
                 comp="$(_apm_json_field "$resp" completedLength)"
@@ -763,30 +908,76 @@ apm_download_one() { # url dest [label] [total]
                             printf '\n\033[?25h' >&2
                             progress_closed=1
                         fi
+                        err="$(_apm_json_field "$resp" errorMessage)"
                         break
                         ;;
                 esac
-                kill -0 "$rpc_pid" 2>/dev/null || break
+                # 长时间没有速度：多半是源连不上，提示出来方便排查服务器
+                now_s="$(date +%s)"
+                case "${speed:-0}" in '' | *[!0-9]*) speed=0 ;; esac
+                if [ "$speed" -eq 0 ]; then
+                    [ "$stall_start" -eq 0 ] && stall_start="$now_s"
+                    if [ $((now_s - stall_start)) -ge "${APM_STALL_TIMEOUT:-${APM_DL_TIMEOUT:-40}}" ] &&
+                       [ $((now_s - stall_last_warn)) -ge 60 ]; then
+                        stall_last_warn="$now_s"
+                        log.warn "$(apm_t "已连续 $((now_s - stall_start)) 秒没有下载速度，可能有源无法连接：$label（源: ${sources:-未知}）" "No download speed for $((now_s - stall_start))s, a mirror may be unreachable: $label (sources: ${sources:-unknown})")"
+                    fi
+                else
+                    stall_start=0
+                fi
+                # 日志里出现"某个源连不上"就提示（下载照常进行）
+                _apm_scan_aria2_log "$_APM_ARIA2_LOG"
+                # 长时间没有任何字节增长：放弃本包，避免无限等待
+                now_s="$(date +%s)"
+                if [ "${comp:-0}" != "${last_comp}" ]; then
+                    last_comp="$comp"
+                    stall_since="$now_s"
+                else
+                    [ -n "$stall_since" ] || stall_since="$now_s"
+                    if [ $((now_s - stall_since)) -ge "$job_stall_timeout" ]; then
+                        _apm_aria2_rpc "$rpc_port" "$rpc_secret" aria2.remove ",\"$gid\"" >/dev/null 2>&1
+                        abandoned=1
+                        log.warn "$(apm_t "$label 已 $((now_s - stall_since)) 秒没有任何下载数据，判定源不可用，放弃该包（源: ${sources:-未知}）" "$label got no data for $((now_s - stall_since))s; giving up on this package (sources: ${sources:-unknown})")"
+                        break
+                    fi
+                fi
+                kill -0 "$_APM_RPC_PID" 2>/dev/null || break
                 sleep 0.2
             done
             if [ "$progress_closed" = "0" ] && _apm_dl_progress_enabled; then
                 _apm_dl_render "$label" "${comp:-0}" "$total" "${num_servers:-$servers}" "${conns:-$maxconn}" 2 "${speed:-0}"
                 printf '\n\033[?25h' >&2
             fi
-            kill "$rpc_pid" 2>/dev/null || true
-            wait "$rpc_pid" 2>/dev/null || true
+            # 守护进程在我们主动收尾之前就已经消失，说明是外部信号（Ctrl+C）打断的
+            local rpc_alive=1
+            kill -0 "$_APM_RPC_PID" 2>/dev/null || rpc_alive=0
+            _apm_aria2_stop_rpc
+            # 收尾前把日志里最后一批源失败也提示出来
+            _apm_scan_aria2_log "$_APM_ARIA2_LOG"
+            # 没有任何字节增长：已经放弃这个包，不再回退 curl 重试
+            if [ "$abandoned" = "1" ]; then
+                [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+                rm -f -- "${dest}.aria2"
+                return 1
+            fi
             if [ "$finished" = "1" ] && [ -s "$dest" ]; then
-                [ "$log" != "/dev/null" ] && rm -f -- "$log"
+                [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
                 log.debug "aria2c 下载完成：源 ${num_servers:-$servers} 个，实际连接 ${conns:-$maxconn}"
                 return 0
             fi
-            err=""
-            if [ -s "$log" ]; then
+            # aria2 的 errorMessage（如"连接被拒绝"）比守护进程日志更有用，优先保留
+            if [ -z "$err" ] && [ -s "$log" ]; then
                 err="$(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
             fi
-            [ "$log" != "/dev/null" ] && rm -f -- "$log"
+            [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
             rm -f -- "${dest}.aria2"
-            log.warn "$(apm_t "aria2c 下载失败，改用 curl 单线程下载: ${err:-未知错误}" "aria2c download failed; falling back to single-thread curl: ${err:-unknown error}")"
+            # 被信号打断（Ctrl+C）：绝不能再改用 curl 偷偷重下一遍
+            if [ "$rpc_alive" = "0" ]; then
+                rm -f -- "${dest}.part"
+                log.warn "$(apm_t "下载已被中断: $label" "Download interrupted: $label")"
+                return 130
+            fi
+            log.warn "$(apm_t "aria2c 下载失败，改用 curl 单线程下载: ${err:-未知错误}（源: ${sources:-未知}）" "aria2c download failed; falling back to single-thread curl: ${err:-unknown error} (sources: ${sources:-unknown})")"
         fi
     fi
 
@@ -801,7 +992,7 @@ apm_download_one() { # url dest [label] [total]
     pid=$!
     _apm_dl_progress_wait "$pid" "${dest}.part"
     rc=$?
-    [ "$log" != "/dev/null" ] && rm -f -- "$log"
+    [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
     if [ "$rc" -eq 0 ] && [ -s "${dest}.part" ]; then
         mv -f -- "${dest}.part" "$dest"
         return 0

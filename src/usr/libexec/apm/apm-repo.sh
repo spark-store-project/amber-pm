@@ -67,6 +67,16 @@ _apm_conf_value_effective() { # key
     [ -s "$APM_APTFAST_CONF" ] && _apm_conf_value "$1" "$APM_APTFAST_CONF"
 }
 
+# 从配置的 _DOWNLOADER 里取某个 aria2 参数值（超时/连接超时等只写在这一行里）
+_apm_conf_downloader_arg() { # 参数名 默认值
+    local key="$1" fallback="$2" raw v
+    raw="$(_apm_conf_value_effective _DOWNLOADER)"
+    [ -n "$raw" ] || { printf '%s\n' "$fallback"; return 0; }
+    v="$(printf '%s\n' "$raw" | sed -n "s/.*$key=\\([0-9][0-9]*\\).*/\\1/p" | head -1)"
+    [ -n "$v" ] || v="$fallback"
+    printf '%s\n' "$v"
+}
+
 # 把有效配置应用到 APM_* 变量
 _apm_aptss_conf_parse() {
     local v
@@ -76,8 +86,11 @@ _apm_aptss_conf_parse() {
     v="$(_apm_conf_value_effective _MAX_RETRY)" && [ -n "$v" ] && APM_MAXRETRY="$v"
     v="$(_apm_conf_value_effective _MAXNUM)" && [ -n "$v" ] && APM_MAXNUM="$v"
     v="$(_apm_conf_value_effective _MAXCONPERSRV)" && [ -n "$v" ] && APM_MAXCONPERSRV="$v"
+    # 无数据超时/连接超时也沿用配置里 _DOWNLOADER 的值，避免源挂住时无限等待
+    APM_DL_TIMEOUT="$(_apm_conf_downloader_arg '--timeout' "${APM_DL_TIMEOUT:-40}")"
+    APM_CONNECT_TIMEOUT="$(_apm_conf_downloader_arg '--connect-timeout' "${APM_CONNECT_TIMEOUT:-30}")"
     [ -s "$APM_APTFAST_LOCAL" ] && log.debug "使用本地配置覆盖: $APM_APTFAST_LOCAL"
-    log.debug "下载参数: split=$APM_SPLITCON min-split=$APM_MINSPLITSZ piece=$APM_PIECEALGO retry=$APM_MAXRETRY maxnum=$APM_MAXNUM maxconn=$APM_MAXCONPERSRV"
+    log.debug "下载参数: split=$APM_SPLITCON min-split=$APM_MINSPLITSZ piece=$APM_PIECEALGO retry=$APM_MAXRETRY maxnum=$APM_MAXNUM maxconn=$APM_MAXCONPERSRV timeout=${APM_DL_TIMEOUT}s connect-timeout=${APM_CONNECT_TIMEOUT}s"
 }
 
 apm_aptss_conf_load() { # [--refresh]
