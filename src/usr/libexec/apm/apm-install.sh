@@ -333,8 +333,21 @@ apm_base_init() { # 包名
 # 应用 staging 到系统
 # ---------------------------------------------------------------------------
 _apm_apply_staging() { # staging
-    # staging 内所有路径已通过白名单检查
-    cp -a "$1/." "${APM_ROOT}/" || return 1
+    # staging 内所有路径已通过白名单检查。
+    # 不能写成 `cp -a "$1/." "${APM_ROOT}/"`：这样会把 staging 目录自身的属性
+    # （模式、属主、时间戳、SELinux 标签）一并写到目标目录上。APM_ROOT 默认是
+    # /，在 SELinux 系统上会把 / 的标签改成 var_lib_t，导致 rootless podman
+    # 等无法 remount /（Gitee #IKZINR）。所以只逐个复制子项。
+    local entry
+    local -a cp_opts=(-a)
+    # 同时不让 staging 的标签覆盖目标路径上应有的 SELinux 标签
+    if cp --help 2>/dev/null | grep -q -- '--no-preserve'; then
+        cp_opts+=(--no-preserve=context)
+    fi
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        cp "${cp_opts[@]}" -- "$entry" "${APM_ROOT}/" || return 1
+    done
     return 0
 }
 

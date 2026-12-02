@@ -318,7 +318,13 @@ assert_contains "安装计划包含依赖" "$out" "fake-base"
 assert_contains "安装前询问确认" "$out" "是否继续"
 assert_no_file "$(state)/fake-app" "未确认时不安装应用"
 assert_no_file "$(state)/fake-base" "未确认时不安装依赖"
+# 安装根目录（真实系统的 /）自身的属性不能被写入：SELinux 系统上把 /
+# 标成 var_lib_t 会让 rootless podman 无法 remount /（Gitee #IKZINR）。
+chmod 750 "$ROOT"
+touch -d '2020-01-02 03:04:05' "$ROOT"
 out="$(run_apm install -y fake-app)"
+assert_eq "安装不改动安装根目录权限" "750" "$(stat -c %a "$ROOT")"
+assert_eq "安装不改动安装根目录时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT" | cut -d. -f1)"
 assert_contains "安装 fake-app" "$out" "安装 fake-app 1.0"
 assert_contains "先安装依赖 fake-base" "$out" "安装 fake-base 1.0"
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "应用文件已安装"
