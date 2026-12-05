@@ -51,42 +51,28 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.0.6
+APM - Amber Package Manager 2.0.7
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
 
 Commands:
-  install <pkg>...         Install packages (also accepts local .deb paths)
-  reinstall <pkg>...       Reinstall packages
-  remove <pkg>...          Remove packages (and dependents, after confirmation)
-  autoremove [<pkg>...]    Remove no-longer-needed dependencies
-  update                   Refresh the repository index (including Spark config)
-  upgrade                  Upgrade all upgradable packages
-  hold / unhold <pkg>...   Hold / unhold package versions
-  list                     List packages
-  search <keyword>         Search packages
-  show <pkg>...            Show package information
-  policy <pkg>...          Show installed/candidate versions
-  depends / rdepends <pkg>...  Show dependencies / reverse dependencies
-  download <pkg>...        Download packages to the current directory
-  clean                    Clean the download cache
-  migrate                  Migrate from the legacy management environment
-  debug                    Print host and APM diagnostic information
-
-  launch <package> [args...]        Launch a package via its app launcher
+  install <pkg>[=<ver>]...  Install packages (also accepts local .deb paths)
+  remove <pkg>...           Remove packages (removes dependents too, after confirmation)
+  update                    Refresh repository index (including Spark service config)
+  upgrade                   Upgrade all upgradable packages
+  list                      List packages
+  search <keyword>          Search packages
+  show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
-  sandbox-run / bwrap-run <package> ...  Sandboxed / bwrap-based execution
-  ssinstall <local deb>    Install a local Spark package (verification required;
-                           intended as the compliant elevation entry point)
-  ssaudit <local deb>      Install a local package even if verification fails
-
-  amber / xmp360 / bronya  Easter eggs
+  launch <package> [args...]           Launch a package via its app launcher
 
   -h, --help        Show this help
-  --help-all        Show full help
+  --help-all        Show full help (all other commands)
   -v, --version     Show APM version
 ```
+
+Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, clean, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs).
 
 ### Native package management (2.0.0+)
 

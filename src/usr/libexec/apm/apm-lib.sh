@@ -439,6 +439,32 @@ APM_DL_LAST_PCT=0
 # 单次下载涉及的源主机，便于报告"源连不上"
 APM_DL_SOURCES=""
 
+# 进度条会隐藏光标。Ctrl+C 等信号打断时脚本不一定能走到收尾代码，所以进度
+# 开始时挂一个 EXIT trap，无论正常结束还是被打断都把光标恢复，避免终端里
+# 光标一直消失（要 reset 或重登才能恢复）。
+APM_CURSOR_HIDDEN=0
+
+_apm_cursor_show() {
+    if [ "${APM_CURSOR_HIDDEN:-0}" = "1" ]; then
+        printf '\n\033[?25h' >&2
+        APM_CURSOR_HIDDEN=0
+    fi
+}
+
+_apm_cursor_hide() {
+    [ "${APM_CURSOR_HIDDEN:-0}" = "1" ] && return 0
+    _apm_dl_progress_enabled || return 0
+    APM_CURSOR_HIDDEN=1
+    # 先装 trap 再隐藏光标，避免刚隐藏就被信号打断的窗口期。
+    # 正常结束、Ctrl+C、kill 都要把光标显示回来；信号 trap 里显式 exit，
+    # 否则装了 INT trap 之后 Ctrl+C 只会执行 trap、脚本继续往下跑。
+    # shellcheck disable=SC2064
+    trap '_apm_cursor_show' EXIT
+    trap '_apm_cursor_show; exit 130' INT
+    trap '_apm_cursor_show; exit 143' TERM HUP
+    printf '\033[?25l' >&2
+}
+
 _apm_dl_progress_enabled() {
     [ "${APM_NO_PROGRESS:-0}" = "1" ] && return 1
     [ -t 2 ]
@@ -606,9 +632,7 @@ _apm_dl_progress_begin() { # label total servers conns [noinc]
     APM_DL_LAST_BYTES=""
     APM_DL_LAST_MS="$(_apm_dl_now_ms)"
     APM_DL_ACTIVE=1
-    if _apm_dl_progress_enabled; then
-        printf '\033[?25l' >&2
-    fi
+    _apm_cursor_hide
 }
 
 _apm_dl_progress_wait() { # pid file
@@ -632,7 +656,7 @@ _apm_dl_progress_wait() { # pid file
     else
         _apm_dl_render "$APM_DL_LABEL" "$got" "$APM_DL_TOTAL" "$APM_DL_SERVERS" "$APM_DL_CONNS" 2
     fi
-    printf '\n\033[?25h' >&2
+    _apm_cursor_show
     APM_DL_ACTIVE=0
     return "$rc"
 }
@@ -896,7 +920,7 @@ apm_download_one() { # url dest [label] [total]
                     complete)
                         if _apm_dl_progress_enabled; then
                             _apm_dl_render "$label" "$comp" "$total" "$num_servers" "$conns" 1 "$speed"
-                            printf '\n\033[?25h' >&2
+                            _apm_cursor_show
                             progress_closed=1
                         fi
                         finished=1
@@ -905,7 +929,7 @@ apm_download_one() { # url dest [label] [total]
                     error | removed)
                         if _apm_dl_progress_enabled; then
                             _apm_dl_render "$label" "$comp" "$total" "$num_servers" "$conns" 2 "$speed"
-                            printf '\n\033[?25h' >&2
+                            _apm_cursor_show
                             progress_closed=1
                         fi
                         err="$(_apm_json_field "$resp" errorMessage)"
@@ -946,7 +970,7 @@ apm_download_one() { # url dest [label] [total]
             done
             if [ "$progress_closed" = "0" ] && _apm_dl_progress_enabled; then
                 _apm_dl_render "$label" "${comp:-0}" "$total" "${num_servers:-$servers}" "${conns:-$maxconn}" 2 "${speed:-0}"
-                printf '\n\033[?25h' >&2
+                _apm_cursor_show
             fi
             # 守护进程在我们主动收尾之前就已经消失，说明是外部信号（Ctrl+C）打断的
             local rpc_alive=1

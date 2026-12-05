@@ -21,6 +21,8 @@ for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-install.sh apm-s
 done
 
 # 帮助信息函数
+# 直接运行 apm / apm -h 只列常用命令（增删改查 + 运行）；高级命令、
+# ssinstall/ssaudit、彩蛋等收进 apm --help-all，避免默认帮助太长。
 show_help() {
     if apm_is_zh; then
         apm_print_zh "$(cat <<EOF
@@ -29,43 +31,20 @@ APM - Amber Package Manager ${VERSION}
 Usage:
   $SCRIPT_NAME [COMMAND] [OPTIONS] [PACKAGES...]
 
-Commands:
+常用命令:
   install <包>...        安装软件包（也支持本地 .deb 路径）
-  reinstall <包>...      重新安装
-  remove <包>...         卸载软件包（会连同依赖它的已安装包一起卸载，并询问确认）
-  autoremove [<包>...]   自动卸载不再需要的依赖（可同时卸载指定包）
+  remove <包>...         卸载软件包（会先卸载依赖它的包并询问确认）
   update                 更新仓库索引（含星火服务配置）
   upgrade                升级所有可升级的软件包
-  hold / unhold <包>...  锁定 / 解锁软件包版本
   list                   查看软件包
   search <关键词>        搜索软件包
   show <包>...           展示包信息
-  policy <包>...         查看已安装/候选版本
-  depends / rdepends <包>...  查看依赖 / 被依赖
-  download <包>...       下载软件包到当前目录
-  clean                  清理下载缓存
-  migrate                从旧版管理环境迁移到原生包管理
-  debug                  打印主机与 APM 调试信息
+  run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
+  launch <包> [参数...]       通过应用启动器启动软件包
 
-  launch <package> [args...]  启动软件包（通过应用启动器）
-  run <package> [EXEC_PATH] [args...]  运行指定软件包的可执行文件（可指定容器内路径）
-  sandbox-run <package> [EXEC_PATH] [args...] 运行指定软件包的可执行文件（主目录沙箱化）
-  bwrap-run <package> [EXEC_PATH] [args...] 运行指定软件包的可执行文件（使用 bwrap）
-  ssinstall <本地deb>    本地安装星火包（校验失败拒绝；外部安装器提权入口）
-  ssaudit <本地deb>      本地安装本地包（校验失败也继续安装）
-
-  install 选项:
-    --force-outside-paths  允许包写入自身目录之外（高风险，默认拒绝）
-
-  amber             彩蛋功能
-  xmp360            彩蛋功能
-  bronya            彩蛋功能
-
-  -h, --help        显示此帮助信息
-  --help-all        显示完整帮助信息
+  -h, --help        显示此帮助
+  --help-all        显示完整帮助（含更多高级命令）
   -v, --version     展示APM版本号
-
-                                            本 APM 具有兔兔伯爵，女武神装甲和超级大运之力。
 EOF
 )"
         printf '\n'
@@ -78,47 +57,64 @@ Usage:
 
 Commands:
   install <pkg>[=<ver>]...  Install packages (also accepts local .deb paths)
-  reinstall <pkg>...      Reinstall packages
-  remove <pkg>...         Remove packages (removes packages depending on them too, after confirmation)
-  autoremove [<pkg>...]   Remove no-longer-needed dependencies (optionally with extra packages)
-  update                  Refresh repository index (including Spark service config)
-  upgrade                 Upgrade all upgradable packages
-  hold / unhold <pkg>...  Hold / unhold package versions
-  list                    List packages
-  search <keyword>        Search packages
-  show <pkg>...           Show package information
-  policy <pkg>...         Show installed/candidate versions
-  depends / rdepends <pkg>...  Show dependencies / reverse dependencies
-  download <pkg>...       Download packages to the current directory
-  clean                   Clean download cache
-  migrate                 Migrate from the legacy management environment
-  debug                   Print host and APM diagnostic information
-
-  launch <package> [args...]        Launch a package via the app launcher
+  remove <pkg>...           Remove packages (removes dependents too, after confirmation)
+  update                    Refresh repository index (including Spark service config)
+  upgrade                   Upgrade all upgradable packages
+  list                      List packages
+  search <keyword>          Search packages
+  show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
-  sandbox-run <package> [EXEC_PATH] [args...]  Run with a sandboxed HOME
-  bwrap-run <package> [EXEC_PATH] [args...]    Run with bwrap
-  ssinstall <local deb>   Install a local Spark package (verify required; elevation entry)
-  ssaudit <local deb>     Install a local package even if verification fails
-
-  install options:
-    --force-outside-paths  Allow writing outside the package directory (risky; refused by default)
-
-  amber / xmp360 / bronya   Easter eggs
+  launch <package> [args...]           Launch a package via its app launcher
 
   -h, --help        Show this help
-  --help-all        Show full help
+  --help-all        Show full help (all other commands)
   -v, --version     Show APM version
-
-                                            This APM has Count Bunny, Valkyrie armor and Super Truck power.
 EOF
     fi
 }
 
 show_help_all() {
-    show_help
     if apm_is_zh; then
         apm_print_zh "$(cat <<EOF
+APM - Amber Package Manager ${VERSION}
+
+Usage:
+  $SCRIPT_NAME [COMMAND] [OPTIONS] [PACKAGES...]
+
+常用命令:
+  install <包>...        安装软件包（也支持本地 .deb 路径）
+  remove <包>...         卸载软件包（会先卸载依赖它的包并询问确认）
+  update                 更新仓库索引（含星火服务配置）
+  upgrade                升级所有可升级的软件包
+  list                   查看软件包
+  search <关键词>        搜索软件包
+  show <包>...           展示包信息
+  run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
+  launch <包> [参数...]       通过应用启动器启动软件包
+
+高级命令:
+  reinstall <包>...      重新安装软件包
+  autoremove [<包>...]   自动卸载不再需要的依赖（可同时卸载指定包）
+  hold / unhold <包>...  锁定 / 解锁软件包版本
+  policy <包>...         查看已安装/候选版本
+  depends / rdepends <包>...  查看依赖 / 被依赖
+  download <包>...       下载软件包到当前目录
+  clean                  清理下载缓存
+  migrate                从旧版管理环境迁移到原生包管理
+  debug                  打印主机与 APM 调试信息
+  sandbox-run <包> [路径] [参数...]  在沙箱化 HOME 中运行命令
+  bwrap-run <包> [路径] [参数...]    使用 bwrap 运行命令
+  ssinstall <本地deb>    本地安装星火包（校验失败拒绝；外部安装器提权入口）
+  ssaudit <本地deb>      本地安装本地包（校验失败也继续安装）
+
+  install 选项:
+    --force-outside-paths  允许包写入自身目录之外（高风险，默认拒绝）
+
+  amber / xmp360 / bronya  彩蛋功能
+
+  -h, --help        显示此帮助
+  --help-all        显示完整帮助
+  -v, --version     展示APM版本号
 
 说明:
   APM 的包管理已改为原生实现：直接从星火 APM 仓库（apt 兼容格式）获取索引，
@@ -134,11 +130,52 @@ show_help_all() {
   * 旧版（1.3.x）用户请先执行 sudo apm migrate 迁移已安装的包
 
   调试: APM_DEBUG=1 输出调试日志；APM_ROOT=<目录> 可把数据目录重定向到测试目录
+
+                                            本 APM 具有兔兔伯爵，女武神装甲和超级大运之力。
 EOF
 )"
         printf '\n'
     else
         cat <<EOF
+APM - Amber Package Manager ${VERSION}
+
+Usage:
+  $SCRIPT_NAME [COMMAND] [OPTIONS] [PACKAGES...]
+
+Commands:
+  install <pkg>[=<ver>]...  Install packages (also accepts local .deb paths)
+  remove <pkg>...           Remove packages (removes dependents too, after confirmation)
+  update                    Refresh repository index (including Spark service config)
+  upgrade                   Upgrade all upgradable packages
+  list                      List packages
+  search <keyword>          Search packages
+  show <pkg>...             Show package information
+  run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
+  launch <package> [args...]           Launch a package via its app launcher
+
+Advanced commands:
+  reinstall <pkg>...        Reinstall packages
+  autoremove [<pkg>...]     Remove no-longer-needed dependencies (optionally with extra packages)
+  hold / unhold <pkg>...    Hold / unhold package versions
+  policy <pkg>...           Show installed/candidate versions
+  depends / rdepends <pkg>...  Show dependencies / reverse dependencies
+  download <pkg>...         Download packages to the current directory
+  clean                     Clean download cache
+  migrate                   Migrate from the legacy management environment
+  debug                     Print host and APM diagnostic information
+  sandbox-run <package> [EXEC_PATH] [args...]  Run with a sandboxed HOME
+  bwrap-run <package> [EXEC_PATH] [args...]    Run with bwrap
+  ssinstall <local deb>     Install a local Spark package (verify required; elevation entry)
+  ssaudit <local deb>       Install a local package even if verification fails
+
+  install options:
+    --force-outside-paths   Allow writing outside the package directory (risky; refused by default)
+
+  amber / xmp360 / bronya   Easter eggs
+
+  -h, --help        Show this help
+  --help-all        Show full help
+  -v, --version     Show APM version
 
 Notes:
   APM now uses a native package manager: it fetches and verifies the apt-style
@@ -155,6 +192,8 @@ Notes:
   * Users upgrading from 1.3.x should run: sudo apm migrate
 
   Debug: APM_DEBUG=1 for debug logs; APM_ROOT=<dir> redirects the data directory.
+
+                                            This APM has Count Bunny, Valkyrie armor and Super Truck power.
 EOF
     fi
 }
@@ -849,6 +888,10 @@ apm_debug_info() {
 # 命令分发
 # =============================================================================
 case "$1" in
+    "")
+        show_help
+        exit 0
+        ;;
     install)
         shift
         apm_cmd_install "$@"

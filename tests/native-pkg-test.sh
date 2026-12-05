@@ -683,5 +683,57 @@ assert_eq "desktop-fix 不改动系统图标路径" \
     "Icon=/usr/share/icons/hicolor/512x512/apps/qq.png" \
     "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/host.desktop")"
 
+# ===========================================================================
+# 14. 帮助信息：默认只列常用命令，高级命令/ssinstall/ssaudit/彩蛋进 --help-all
+# ===========================================================================
+help_out="$(run_apm --help)"
+assert_contains "默认帮助包含常用安装命令" "$help_out" "install <包>"
+assert_contains "默认帮助包含运行命令" "$help_out" "run <包>"
+assert_contains "默认帮助提示 --help-all" "$help_out" "--help-all"
+assert_not_contains "默认帮助不展开 ssinstall" "$help_out" "ssinstall"
+assert_not_contains "默认帮助不展开 ssaudit" "$help_out" "ssaudit"
+assert_not_contains "默认帮助不展开 autoremove" "$help_out" "autoremove"
+assert_not_contains "默认帮助不展开彩蛋" "$help_out" "彩蛋"
+all_help="$(run_apm --help-all)"
+assert_contains "--help-all 包含 reinstall" "$all_help" "reinstall"
+assert_contains "--help-all 包含 autoremove" "$all_help" "autoremove"
+assert_contains "--help-all 包含 ssinstall" "$all_help" "ssinstall"
+assert_contains "--help-all 包含 ssaudit" "$all_help" "ssaudit"
+assert_contains "--help-all 包含彩蛋" "$all_help" "彩蛋"
+assert_eq "直接运行 apm 等价于 --help" "$help_out" "$(run_apm)"
+
+# 进度条隐藏光标后，正常收尾和 Ctrl+C/异常退出都必须把光标显示回来
+cursor_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    APM_CURSOR_HIDDEN=1
+    _apm_cursor_show
+    printf " flag=%s" "$APM_CURSOR_HIDDEN"
+' 2>&1)"
+assert_contains "光标恢复输出显示序列" "$cursor_out" "?25h"
+assert_contains "光标恢复后状态清零" "$cursor_out" "flag=0"
+trap_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_dl_progress_enabled() { return 0; }
+    _apm_cursor_hide
+    exit 0
+' 2>&1)"
+assert_contains "退出时 EXIT trap 恢复光标" "$trap_out" "?25h"
+int_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_dl_progress_enabled() { return 0; }
+    _apm_cursor_hide
+    kill -INT $$
+    sleep 1
+    echo still-running
+' 2>&1)"
+assert_contains "Ctrl+C 时恢复光标" "$int_out" "?25h"
+assert_not_contains "Ctrl+C 后不再继续执行" "$int_out" "still-running"
+noshow="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_cursor_hide
+    printf "%s" "$APM_CURSOR_HIDDEN"
+' 2>/dev/null)"
+assert_eq "非 TTY 不隐藏光标" "0" "$noshow"
+
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]
