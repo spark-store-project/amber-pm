@@ -28,7 +28,7 @@
   xdg-user-dirs,
   xz,
   zenity,
-  version ? "2.0.5",
+  version ? "2.0.6",
   sourceRoot ? ../.,
   src ? lib.cleanSourceWith {
     src = sourceRoot;

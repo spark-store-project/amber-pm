@@ -116,6 +116,9 @@ echo "fake ace-init for $PACKAGE_NAME" > "$APM_TEST_INIT_MARKER"
 exit 0
 EOF
 chmod +x "$d/var/lib/apm/fake-base/files/bin/ace-init"
+# 模拟 umask 002 打出来的 deb：顶层目录是 0775、时间戳是打包时间
+chmod 0775 "$d/var" "$d/var/lib"
+touch -d '2021-06-07 08:09:10' "$d/var" "$d/var/lib"
 make_deb "$REPO/pool/fake-base_1.0_all.deb" fake-base 1.0 "" "$d"
 
 # ---- fake-app 1.0（依赖 base） ----
@@ -132,6 +135,10 @@ Name=Fake App
 Icon=/var/lib/apm/apm/files/ace-env/var/lib/apm/fake-app/files/core/icon.png
 Exec=apm run fake-app /opt/fake/fake-app
 EOF
+chmod 0775 "$d/var" "$d/var/lib"
+touch -d '2021-06-07 08:09:10' "$d/var" "$d/var/lib"
+# 新目录仍要沿用包内权限（不能一律按 umask 生成）
+chmod 0750 "$d/var/lib/apm/fake-app"
 make_deb "$REPO/pool/fake-app_1.0_all.deb" fake-app 1.0 "fake-base" "$d"
 
 # ---- fake-app 2.0（升级：去掉 only-in-1.0，新增 only-in-2.0） ----
@@ -164,6 +171,8 @@ make_deb "$REPO/pool/fake-addon_1.0_all.deb" fake-addon 1.0 "fake-base" "$d"
 d="$(pkg_data evil-path)"
 mkdir -p "$d/usr/bin"
 printf 'evil\n' > "$d/usr/bin/apm-evil"
+chmod 0775 "$d/usr" "$d/usr/bin"
+touch -d '2021-06-07 08:09:10' "$d/usr" "$d/usr/bin"
 make_deb "$REPO/pool/evil-path_1.0_all.deb" evil-path 1.0 "" "$d"
 
 # ---------------------------------------------------------------------------
@@ -320,14 +329,23 @@ assert_no_file "$(state)/fake-app" "未确认时不安装应用"
 assert_no_file "$(state)/fake-base" "未确认时不安装依赖"
 # 安装根目录（真实系统的 /）自身的属性不能被写入：SELinux 系统上把 /
 # 标成 var_lib_t 会让 rootless podman 无法 remount /（Gitee #IKZINR）。
+# staging 里的 /var、/var/lib 等目录可能是 0775 且带着打包时间，合并时也不能
+# 覆盖宿主机已有目录的权限和时间戳（Gitee #IKZA26）。
 chmod 750 "$ROOT"
-touch -d '2020-01-02 03:04:05' "$ROOT"
+chmod 751 "$ROOT/var"
+chmod 700 "$ROOT/var/lib"
+touch -d '2020-01-02 03:04:05' "$ROOT" "$ROOT/var" "$ROOT/var/lib"
 out="$(run_apm install -y fake-app)"
 assert_eq "安装不改动安装根目录权限" "750" "$(stat -c %a "$ROOT")"
 assert_eq "安装不改动安装根目录时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT" | cut -d. -f1)"
+assert_eq "安装不改动 /var 权限" "751" "$(stat -c %a "$ROOT/var")"
+assert_eq "安装不改动 /var 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/var" | cut -d. -f1)"
+assert_eq "安装不改动 /var/lib 权限" "700" "$(stat -c %a "$ROOT/var/lib")"
+assert_eq "安装不改动 /var/lib 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/var/lib" | cut -d. -f1)"
 assert_contains "安装 fake-app" "$out" "安装 fake-app 1.0"
 assert_contains "先安装依赖 fake-base" "$out" "安装 fake-base 1.0"
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "应用文件已安装"
+assert_eq "新目录沿用包内权限" "750" "$(stat -c %a "$(state)/fake-app")"
 legacy_icon_link="$(state)/apm/files/ace-env/var/lib/apm/fake-app"
 assert_eq "旧版 Icon 路径已有兼容软链" "$ROOT/var/lib/apm/fake-app" "$(readlink "$legacy_icon_link")"
 assert_file "$(state)/fake-base/files/ace-env.tar.xz" "base 包 rootfs 保留（测试模式跳过 init）"
@@ -383,9 +401,16 @@ out="$(run_apm install -y evil-path)"
 assert_contains "越界包被拒绝" "$out" "试图写入包目录之外"
 assert_no_file "$ROOT/usr/bin/apm-evil" "越界文件未写入"
 assert_not_contains "拒绝时不写数据库" "$(run_apm list --installed)" "evil-path"
+# --force-outside-paths 写入 /usr 时同样不能改动宿主已有目录的属性
+mkdir -p "$ROOT/usr/bin"
+chmod 755 "$ROOT/usr" "$ROOT/usr/bin"
+touch -d '2020-01-02 03:04:05' "$ROOT/usr"
 out="$(run_apm install -y --force-outside-paths evil-path)"
 assert_contains "强制安装成功" "$out" "安装 evil-path 1.0"
 assert_file "$ROOT/usr/bin/apm-evil" "强制安装写入越界路径"
+assert_eq "强制安装不改动 /usr 权限" "755" "$(stat -c %a "$ROOT/usr")"
+assert_eq "强制安装不改动 /usr 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/usr" | cut -d. -f1)"
+assert_eq "强制安装不改动 /usr/bin 权限" "755" "$(stat -c %a "$ROOT/usr/bin")"
 run_apm remove -y evil-path >/dev/null
 assert_no_file "$ROOT/usr/bin/apm-evil" "卸载时删除越界文件"
 

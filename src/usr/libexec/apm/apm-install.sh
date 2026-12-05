@@ -334,21 +334,54 @@ apm_base_init() { # 包名
 # ---------------------------------------------------------------------------
 _apm_apply_staging() { # staging
     # staging 内所有路径已通过白名单检查。
-    # 不能写成 `cp -a "$1/." "${APM_ROOT}/"`：这样会把 staging 目录自身的属性
-    # （模式、属主、时间戳、SELinux 标签）一并写到目标目录上。APM_ROOT 默认是
-    # /，在 SELinux 系统上会把 / 的标签改成 var_lib_t，导致 rootless podman
-    # 等无法 remount /（Gitee #IKZINR）。所以只逐个复制子项。
-    local entry
-    local -a cp_opts=(-a)
-    # 同时不让 staging 的标签覆盖目标路径上应有的 SELinux 标签
-    if cp --help 2>/dev/null | grep -q -- '--no-preserve'; then
-        cp_opts+=(--no-preserve=context)
+    #
+    # 不能写成 `cp -a "$1/." "${APM_ROOT}/"`，也不能只逐个 `cp -a` 顶层子项：
+    # GNU cp 在合并目录时会把 staging 目录自身的属性（模式、属主、时间戳、
+    # SELinux 标签）写到目标目录上。APM_ROOT 默认是 /，而打包环境 umask 002
+    # 时包内 ./var、./var/lib 等目录是 0775、时间戳是打包时间，于是宿主机
+    # 的 /、/var、/var/lib 会被改成 0775 并覆盖 mtime（Gitee #IKZA26）；
+    # SELinux 系统上 / 还会被标成 var_lib_t，rootless podman 无法 remount /
+    # （Gitee #IKZINR）。
+    #
+    # 和 dpkg 一样：宿主机上已存在的目录不再出现在写入的 tar 流里，因此它们
+    # 的权限、属主、时间戳都不会被改写；在其中新建文件时 mtime 由内核自然
+    # 更新。只有缺失的目录才按包内属性创建，文件、软链接等仍用包内属性。
+    local list rc p
+    local -a tar_opts=()
+    if tar --help 2>/dev/null | grep -q -- '--no-selinux'; then
+        # 不让 staging 的 SELinux 标签覆盖目标路径，新路径按策略得到自己的标签
+        tar_opts+=(--no-selinux)
     fi
-    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-        [ -e "$entry" ] || [ -L "$entry" ] || continue
-        cp "${cp_opts[@]}" -- "$entry" "${APM_ROOT}/" || return 1
-    done
-    return 0
+
+    list="$(mktemp "${TMPDIR:-/tmp}/apm-apply.XXXXXX")" || return 1
+    if ! (
+        set -e
+        set -o pipefail
+        cd "$1" || exit 1
+        # 只列出宿主上还不存在的目录（find 保证父目录先于子目录）
+        find . -mindepth 1 -type d -print0 | while IFS= read -r -d '' p; do
+            if [ -d "${APM_ROOT}/${p}" ]; then
+                continue
+            fi
+            printf '%s\0' "$p"
+        done
+        # 文件、软链接、设备节点等，按包内属性覆盖/新建
+        find . -mindepth 1 ! -type d -print0
+    ) > "$list"; then
+        rm -f -- "$list"
+        return 1
+    fi
+
+    (
+        set -o pipefail
+        tar --null --verbatim-files-from --no-recursion \
+            -cf - "${tar_opts[@]}" -C "$1" -T "$list" |
+            tar -xf - "${tar_opts[@]}" -C "${APM_ROOT}/" \
+                --no-overwrite-dir --no-same-owner --preserve-permissions
+    )
+    rc=$?
+    rm -f -- "$list"
+    return "$rc"
 }
 
 # 删除升级后不再存在、且不属于其它包的文件
