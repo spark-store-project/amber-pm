@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.0.7
+APM - Amber Package Manager 2.0.8
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -103,6 +103,11 @@ Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, downloa
 - `apm install` and `apm remove` show the packages (including dependencies and
   versions) that will be installed or removed, then ask for `y/n` confirmation.
   `-y` skips the prompt for scripts and GUI callers.
+- Package arguments of `install`, `remove`, `upgrade`, `hold`/`unhold`, `show`,
+  `policy`, `depends`/`rdepends`, and `download` accept `*`, `?`, and `[]`
+  globs. Patterns are expanded against the repository index and installed
+  database, e.g. `sudo apm remove 'amber-*'`. Quote patterns so the shell does
+  not expand them against files in the current directory.
 - Downloads display a progress bar with task index, percentage, speed, server
   count, and connection count. Without a TTY, or with `APM_NO_PROGRESS=1`, APM
   falls back to plain log lines.

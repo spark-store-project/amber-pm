@@ -122,6 +122,8 @@ Usage:
   软件包仍然安装在 /var/lib/apm/<包名>/，运行方式（overlay + bwrap）不变。
 
   * 安装需要 root：sudo apm install <包>
+  * install/remove/upgrade/hold 等命令的包名支持 * ? [] 通配符，例如
+    sudo apm remove 'amber-*'；建议加引号，避免被 shell 按当前目录文件提前展开
   * remove 会先计算依赖闭包，按“依赖方先删”的顺序执行，并询问 y/n；
     -y 可跳过确认
   * 包默认只能写自己的目录；写入别处会被拒绝，确认可信可用
@@ -184,6 +186,9 @@ Notes:
   are run with the same overlay + bwrap mechanism.
 
   * Installation requires root: sudo apm install <package>
+  * Package names of install/remove/upgrade/hold and other commands accept
+    * ? [] globs, e.g. sudo apm remove 'amber-*'; quote patterns so the shell
+    does not expand them against files in the current directory
   * remove resolves the dependency closure, removes dependents first, and asks
     for y/n confirmation; use -y to skip the prompt
   * Packages may only write their own directory by default; writing elsewhere

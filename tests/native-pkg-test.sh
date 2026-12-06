@@ -476,6 +476,49 @@ assert_contains "autoremove 清理自动依赖" "$out" "卸载 fake-base"
 assert_eq "已安装列表为空" "Listing..." "$(run_apm list --installed)"
 
 # ===========================================================================
+# 8.1 包名通配符：install/remove/查询等命令支持 * ? []（建议加引号）
+# ===========================================================================
+out="$(run_apm install -y 'fake-a*')"
+assert_contains "通配符安装 fake-app" "$out" "安装 fake-app 2.0"
+assert_contains "通配符安装 fake-addon" "$out" "安装 fake-addon 1.0"
+assert_file "$(state)/fake-app" "通配符安装应用"
+assert_file "$(state)/fake-addon" "通配符安装 addon"
+
+installed_before="$(run_apm list --installed)"
+out="$(run_apm install -y 'no-such-*')"
+assert_contains "安装时无匹配包给出提示" "$out" "没有匹配的软件包: no-such-*"
+assert_eq "无匹配时不改变已安装列表" "$installed_before" "$(run_apm list --installed)"
+
+out="$(run_apm install -y 'fake-app*=1.0')"
+assert_contains "通配符+版本按展开后的包名校验" "$out" "仓库里没有 fake-app 的版本 1.0"
+
+assert_contains "show 支持通配符" "$(run_apm show 'fake-app*')" "Package: fake-app"
+assert_contains "policy 支持 * 通配符" "$(run_apm policy 'fake-app*')" "fake-app:"
+assert_contains "policy 支持 ? 通配符" "$(run_apm policy 'fake-ap?')" "fake-app:"
+assert_contains "policy 支持 [] 通配符" "$(run_apm policy 'fake-[ab]*')" "fake-addon:"
+assert_contains "depends 支持通配符" "$(run_apm depends 'fake-app*')" "fake-base"
+assert_contains "rdepends 支持通配符" "$(run_apm rdepends 'fake-b*')" "fake-app"
+assert_contains "download 支持通配符" \
+    "$( cd "$WORK" && run_apm download --dry-run --print-uris 'fake-a*' )" "fake-app_2.0_all.deb"
+out="$(run_apm upgrade 'fake-*')"
+assert_contains "upgrade 支持通配符" "$out" "fake-app 已是最新版本"
+
+run_apm hold 'fake-*' >/dev/null
+assert_eq "hold 支持通配符" "1" "$(awk '$1=="Held:"{print $2}' "$(state)/apm-conf/db/fake-app/status")"
+run_apm unhold 'fake-*' >/dev/null
+assert_eq "unhold 支持通配符" "0" "$(awk '$1=="Held:"{print $2}' "$(state)/apm-conf/db/fake-app/status")"
+
+out="$(run_apm remove -y 'fake-*')"
+assert_contains "通配符卸载 fake-app" "$out" "卸载 fake-app"
+assert_contains "通配符卸载 fake-addon" "$out" "卸载 fake-addon"
+assert_no_file "$(state)/fake-app" "通配符卸载后应用目录已删除"
+assert_no_file "$(state)/fake-addon" "通配符卸载后 addon 目录已删除"
+assert_eq "通配符卸载后没有残留包" "Listing..." "$(run_apm list --installed)"
+
+out="$(run_apm remove -y 'no-such-*')"
+assert_contains "卸载时无匹配包给出提示" "$out" "没有匹配的软件包: no-such-*"
+
+# ===========================================================================
 # 9. ssinstall / ssaudit（本地 deb 校验）
 # ===========================================================================
 run_apm install -y fake-app >/dev/null   # 重新装回

@@ -24,6 +24,74 @@ _apm_target_version() { # 包名
     fi
 }
 
+# ---------------------------------------------------------------------------
+# 包名通配符（* ? []）
+#
+# install/remove 等命令的包名参数支持 glob，例如：
+#   sudo apm install 'deepin-*'
+#   sudo apm remove 'amber-*'
+# 建议加引号，避免被当前目录里的同名文件提前展开。不含通配符的参数原样返回。
+# ---------------------------------------------------------------------------
+_apm_pkg_has_glob() {
+    case "$1" in
+        *[\*\?\[]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 展开包名通配符：来源 repo / installed / both，结果为每行一个包名（去重）。
+# 任一模式匹配不到包时输出错误并返回 1。
+apm_expand_pkg_patterns() { # 来源 包名...
+    local source="$1"
+    shift
+    [ $# -gt 0 ] || return 0
+
+    local -a universe=()
+    local universe_ready=0
+    local -a unmatched=()
+    local -A seen=()
+    local arg name found
+
+    for arg in "$@"; do
+        if ! _apm_pkg_has_glob "$arg"; then
+            [ "${seen[$arg]:-0}" = "1" ] && continue
+            seen[$arg]=1
+            printf '%s\n' "$arg"
+            continue
+        fi
+
+        # 只在真的用到通配符时才读取索引/数据库
+        if [ "$universe_ready" = "0" ]; then
+            case "$source" in
+                repo) mapfile -t universe < <(apm_repo_names) ;;
+                installed) mapfile -t universe < <(apm_db_list) ;;
+                *) mapfile -t universe < <({ apm_db_list; apm_repo_names; } | sort -u) ;;
+            esac
+            universe_ready=1
+        fi
+
+        found=0
+        for name in "${universe[@]}"; do
+            [ -n "$name" ] || continue
+            # shellcheck disable=SC2053 # 右侧必须保留为 glob 模式
+            [[ "$name" == $arg ]] || continue
+            found=1
+            [ "${seen[$name]:-0}" = "1" ] && continue
+            seen[$name]=1
+            printf '%s\n' "$name"
+        done
+        [ "$found" = "1" ] || unmatched+=("$arg")
+    done
+
+    if [ ${#unmatched[@]} -gt 0 ]; then
+        for arg in "${unmatched[@]}"; do
+            log.error "$(printf "$(apm_t "没有匹配的软件包: %s" "No packages match: %s")" "$arg")"
+        done
+        return 1
+    fi
+    return 0
+}
+
 # 当前登录/所有用户的家目录（卸载时清理 ~/.apm/<包名>）
 apm_home_dirs() {
     if [ -n "${APM_HOME_DIRS:-}" ]; then
@@ -622,13 +690,20 @@ apm_cmd_install() {
     apm_repo_ensure
 
     local p any_failed=0
-    local -a names=()
+    local -a names=() repo_specs=()
     _APM_PIN_VERSION=()
     local p_name p_ver avail
+    # 本地 deb 路径不是包名，先挑出来（稍后单独安装）
     for p in "${packages[@]}"; do
         if [ -f "$p" ] && [ "${p##*.}" = "deb" ]; then
             continue
         fi
+        repo_specs+=("$p")
+    done
+
+    # pkg=version 写法先拆开，通配符只作用在包名部分
+    local -a spec_names=() spec_vers=()
+    for p in "${repo_specs[@]}"; do
         p_name="$p"
         p_ver=""
         case "$p" in
@@ -639,6 +714,26 @@ apm_cmd_install() {
                     log.error "$(apm_t "无效的版本写法: $p（应为 包名=版本）" "Invalid version specification: $p (expected name=version)")"
                     return 1
                 fi
+                ;;
+        esac
+        spec_names+=("$p_name")
+        spec_vers+=("$p_ver")
+    done
+
+    if [ ${#spec_names[@]} -gt 0 ]; then
+        local expanded_out i
+        expanded_out="$(apm_expand_pkg_patterns both "${spec_names[@]}")" || return 1
+        while IFS= read -r p_name; do
+            [ -n "$p_name" ] || continue
+            # 找到该包对应的参数，以便沿用 pkg=version 的版本要求
+            p_ver=""
+            for i in "${!spec_names[@]}"; do
+                # shellcheck disable=SC2053 # 右侧必须保留为 glob 模式
+                [[ "$p_name" == ${spec_names[$i]} ]] || continue
+                p_ver="${spec_vers[$i]}"
+                [ -n "$p_ver" ] && break
+            done
+            if [ -n "$p_ver" ]; then
                 if ! apm_repo_has_pkg_version "$p_name" "$p_ver"; then
                     log.error "$(apm_t "仓库里没有 $p_name 的版本 $p_ver" "Version $p_ver of $p_name is not available in the repository")"
                     avail="$(apm_repo_versions "$p_name" | tr '\n' ' ')"
@@ -647,10 +742,10 @@ apm_cmd_install() {
                     return 1
                 fi
                 _APM_PIN_VERSION[$p_name]="$p_ver"
-                ;;
-        esac
-        names+=("$p_name")
-    done
+            fi
+            names+=("$p_name")
+        done <<< "$expanded_out"
+    fi
 
     # 本地 deb：先安装/升级（其依赖随后解析）
     local -a local_debs=()
@@ -968,7 +1063,14 @@ apm_cmd_remove() {
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定要卸载的软件包" "Please specify package(s) to remove")"
     apm_require_root
 
-    local p
+    # 包名支持通配符（只在已安装的包里匹配）
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
+    packages=()
+    while IFS= read -r p; do
+        [ -n "$p" ] && packages+=("$p")
+    done <<< "$expanded_out"
+
     for p in "${packages[@]}"; do
         apm_db_installed "$p" || {
             log.error "$(apm_t "$(apm_t "未安装: $p" "Not installed: $p")" "Not installed: $p")"
@@ -1054,7 +1156,14 @@ apm_cmd_autoremove() {
         shift
     done
     apm_require_root
-    local any_failed=0 p
+    local any_failed=0 p expanded_out
+    if [ ${#packages[@]} -gt 0 ]; then
+        expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
+        packages=()
+        while IFS= read -r p; do
+            [ -n "$p" ] && packages+=("$p")
+        done <<< "$expanded_out"
+    fi
     for p in "${packages[@]}"; do
         apm_remove_pkg "$p" "$force" || any_failed=1
     done
@@ -1095,9 +1204,13 @@ apm_cmd_upgrade() {
     apm_repo_ensure
 
     local -a targets=()
-    local p
+    local p expanded_out
     if [ ${#only[@]} -gt 0 ]; then
-        targets=("${only[@]}")
+        # 指定包名（可含通配符）时只在已安装的包里匹配
+        expanded_out="$(apm_expand_pkg_patterns installed "${only[@]}")" || return 1
+        while IFS= read -r p; do
+            [ -n "$p" ] && targets+=("$p")
+        done <<< "$expanded_out"
     else
         while IFS= read -r p; do
             [ -n "$p" ] || continue
@@ -1148,29 +1261,33 @@ apm_cmd_upgrade() {
 # ---------------------------------------------------------------------------
 apm_cmd_hold() {
     apm_require_root
-    local p any_failed=0
-    for p in "$@"; do
+    local p any_failed=0 expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         apm_db_installed "$p" || {
             log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$p")"
             any_failed=1
             continue
         }
         apm_db_set_flag "$p" Held 1 && log.info "$(apm_t "已锁定 $p" "Held $p")"
-    done
+    done <<< "$expanded_out"
     return "$any_failed"
 }
 
 apm_cmd_unhold() {
     apm_require_root
-    local p any_failed=0
-    for p in "$@"; do
+    local p any_failed=0 expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         apm_db_installed "$p" || {
             log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$p")"
             any_failed=1
             continue
         }
         apm_db_set_flag "$p" Held 0 && log.info "$(apm_t "已解锁 $p" "Unheld $p")"
-    done
+    done <<< "$expanded_out"
     return "$any_failed"
 }
 
@@ -1308,8 +1425,10 @@ apm_cmd_search() {
 
 apm_cmd_show() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p
-    for p in "$@"; do
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         local stanza
         stanza="$(apm_repo_stanza "$p")"
         if [ -n "$stanza" ]; then
@@ -1326,13 +1445,15 @@ apm_cmd_show() {
         else
             printf 'Installed: no\n\n'
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_policy() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p
-    for p in "$@"; do
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         local inst cand
         inst="$(apm_db_version "$p" 2>/dev/null || true)"
         cand="$(apm_repo_version "$p")"
@@ -1342,26 +1463,30 @@ apm_cmd_policy() {
         if [ -z "$inst" ] && [ -z "$cand" ]; then
             printf '  未找到\n'
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_depends() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p d
-    for p in "$@"; do
+    local p d expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         d="$(apm_repo_depends "$p")"
         if [ -n "$d" ]; then
             printf '%s: %s\n' "$p" "$d"
         else
             printf '%s: 无依赖\n' "$p"
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_rdepends() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p r
-    for p in "$@"; do
+    local p r expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         r="$(apm_repo_rdepends "$p")"
         if [ -n "$r" ]; then
             printf '%s:\n' "$p"
@@ -1369,7 +1494,7 @@ apm_cmd_rdepends() {
         else
             printf '%s: 没有软件包依赖它\n' "$p"
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_download() {
@@ -1389,12 +1514,19 @@ apm_cmd_download() {
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
     apm_repo_ensure || return 1
 
+    # 包名支持通配符（只匹配仓库里的包）
+    local expanded_out p dl_rc
+    expanded_out="$(apm_expand_pkg_patterns repo "${packages[@]}")" || return 1
+    packages=()
+    while IFS= read -r p; do
+        [ -n "$p" ] && packages+=("$p")
+    done <<< "$expanded_out"
+
     APM_DL_TASK_TOTAL="${#packages[@]}"
     [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
     apm_dl_plan_init "${packages[@]}"
     APM_DL_INDEX_PRESET=1
     APM_DL_TASK_INDEX=0
-    local p dl_rc
     for p in "${packages[@]}"; do
         local fn dest url
         APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))

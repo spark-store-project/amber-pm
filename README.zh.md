@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.0.7
+APM - Amber Package Manager 2.0.8
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -83,6 +83,10 @@ Usage:
   需要显式确认（高风险）。
 - `apm install` / `apm remove` 都会先显示将要安装/卸载的包（含依赖、版本），
   再询问 y/n；`-y` 跳过确认，适合脚本和 GUI 调用。
+- `install` / `remove` / `upgrade` / `hold` / `unhold` / `show` / `policy` /
+  `depends` / `rdepends` / `download` 等命令的包名支持 `*`、`?`、`[]` 通配符，
+  会按仓库索引和已安装数据库展开，例如 `sudo apm remove 'amber-*'`。
+  建议给模式加引号，避免被 shell 按当前目录的文件提前展开。
 - 下载时会显示任务序号、进度条、百分比、速度、已用服务器数和连接数；
   没有 TTY 或设置 `APM_NO_PROGRESS=1` 时退回普通日志。
 - aria2 已是包依赖；下载器优先 aria2c，代码仍保留没有 aria2c 时的 curl 兜底。
