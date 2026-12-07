@@ -5,7 +5,7 @@
 # 用一个本地假仓库（file://）和脚本生成的 .deb 覆盖：
 #   仓库索引/aptss 配置读取、依赖解析、安装/升级/卸载、addons 登记、
 #   路径越界拒绝与强制安装、hold、autoremove、ssinstall/ssaudit、
-#   迁移旧管理环境、apm debug 等。
+#   迁移旧管理环境、apm debug、多包 aria2 批量下载与 host-spawn 的 GUI 生命周期。
 #
 # 用法：bash tests/native-pkg-test.sh
 # 不需要 root，也不需要真实的 bwrap/fuse-overlayfs/apt/dpkg。
@@ -54,6 +54,26 @@ assert_file() {
 assert_no_file() {
     if [ -e "$1" ]; then fail "$2（文件仍存在: $1）"; else pass; fi
 }
+
+# ---------------------------------------------------------------------------
+# host-spawn lifecycle regression: the transient systemd scope must not kill a
+# GUI application spawned by xdg-open/gio after the short-lived opener exits.
+# ---------------------------------------------------------------------------
+HOST_SPAWN="$REPO_ROOT/src/var/lib/apm/apm/files/amber-ce-tools/bin-override/host-spawn"
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/systemd-run" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "$APM_SYSTEMD_RUN_ARGS"
+# The real host-spawn appends: -- /usr/bin/env COMMAND ...
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$#" -gt 0 ] || exit 99
+shift
+exec "$@"
+EOF
+chmod +x "$WORK/fakebin/systemd-run"
+APM_SYSTEMD_RUN_ARGS="$WORK/systemd-run.args" PATH="$WORK/fakebin:$PATH" \
+    "$HOST_SPAWN" /bin/true >/dev/null 2>&1
+assert_contains "host-spawn 保留 GUI 子进程生命周期" "$(cat "$WORK/systemd-run.args")" "--property=KillMode=process"
 
 # ---------------------------------------------------------------------------
 # 构造 .deb（ar + tar -J，不依赖 dpkg-deb/ar 命令）

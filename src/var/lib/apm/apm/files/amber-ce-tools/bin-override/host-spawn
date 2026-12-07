@@ -58,7 +58,11 @@ if ! command -v systemd-run >/dev/null 2>&1; then
     exit 127
 fi
 
-args=(systemd-run --user --quiet --wait --pipe --collect)
+# KillMode=process：systemd-run 的临时 service 在主进程（xdg-open/gio）退出后
+# 会 stop 整个 cgroup，默认的 KillMode=control-group 会把刚刚拉起的 GUI 程序
+# 一起杀掉（表现为 xdg-open 返回 0，但窗口不出现；应用已在运行时反而正常）。
+# 只杀主进程，让被拉起的应用留在主机上继续运行。
+args=(systemd-run --user --quiet --wait --pipe --collect --property=KillMode=process)
 
 # TERM 是 host-spawn 默认传递的变量
 if [ -n "${TERM:-}" ]; then
