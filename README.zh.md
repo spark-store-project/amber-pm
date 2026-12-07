@@ -38,41 +38,28 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.0.3
+APM - Amber Package Manager 2.0.9
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
 
-Commands:
+常用命令:
   install <包>...        安装软件包（也支持本地 .deb 路径）
-  reinstall <包>...      重新安装
-  remove <包>...         卸载软件包
-  autoremove [<包>...]   自动卸载不再需要的依赖
+  remove <包>...         卸载软件包（会先卸载依赖它的包并询问确认）
   update                 更新仓库索引（含星火服务配置）
   upgrade                升级所有可升级的软件包
-  hold / unhold <包>...  锁定 / 解锁软件包版本
-  list                   查看已安装软件包
+  list                   查看软件包
   search <关键词>        搜索软件包
   show <包>...           展示包信息
-  policy <包>...         查看已安装/候选版本
-  depends / rdepends <包>...  查看依赖 / 被依赖
-  download <包>...       下载软件包到当前目录
-  clean                  清理下载缓存
-  migrate                从旧版管理环境迁移到原生包管理
-  debug                  打印主机与 APM 调试信息
+  run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
+  launch <包> [参数...]       通过应用启动器启动软件包
 
-  launch <package> [args...]  启动软件包（通过应用启动器）
-  run <package> [EXEC_PATH] [args...]  运行指定软件包的可执行文件
-  sandbox-run / bwrap-run <package> ...  沙箱化运行
-  ssinstall <本地deb>    本地安装星火包（校验失败拒绝；外部安装器提权入口）
-  ssaudit <本地deb>      本地安装本地包（校验失败也继续安装）
-
-  amber / xmp360 / bronya  彩蛋功能
-
-  -h, --help        显示此帮助信息
-  --help-all        显示完整帮助信息
+  -h, --help        显示此帮助
+  --help-all        显示完整帮助（含更多高级命令）
   -v, --version     展示APM版本号
 ```
+
+`apm --help-all` 可查看高级命令（reinstall、autoremove、hold、download、clean、migrate、debug、sandbox-run/bwrap-run、ssinstall/ssaudit、彩蛋等）。
 
 ### 原生包管理（2.0.0+）
 
@@ -92,10 +79,27 @@ Commands:
   )
   ```
   本地文件不会被 `apm update` 覆盖；它优先于服务端下载的配置。
+  目前实际生效的 apt-fast.conf 选项：
+  - `_SPLITCON` / `_MINSPLITSZ` / `_PIECEALGO` / `_MAXCONPERSRV`：分别对应 aria2c 的
+    `-s` / `--min-split-size` / `--stream-piece-selector` / `-x`；
+  - `_MAX_RETRY`：aria2c 的 `--max-tries` 与 curl 的 `--retry`；
+  - `_DOWNLOADER` 里的 `--timeout` / `--connect-timeout`：下载超时与重试判定；
+  - `_MAXNUM`：同时下载的包数（默认 5；设为 1 则逐个下载）；
+  - `MIRRORS=(...)`：同一文件的多镜像并行下载。
+  其余选项（`DOWNLOADBEFORE`、`DLLIST`、`DLDIR`、`APTCACHE`、颜色等）不生效；
+  非法数字会被忽略并告警。
+  这些配置在 `apm install` / `upgrade` / `download` 时也会应用，不只是 `apm update`。
 - 支持 `--force-outside-paths`：软件包默认只允许写入自己的目录；如果要写入其它位置，
   需要显式确认（高风险）。
 - `apm install` / `apm remove` 都会先显示将要安装/卸载的包（含依赖、版本），
   再询问 y/n；`-y` 跳过确认，适合脚本和 GUI 调用。
+- 确认后先把整批 deb 全部下载并校验完，再按依赖顺序逐个安装；任何一个包
+  下载失败都不会进入安装阶段（不会出现装了一半的中间状态）。安装每个包时
+  会依次提示“校验包内容（路径检查）”“解包”“安装”，大包解包期间不再无输出。
+- `install` / `remove` / `upgrade` / `hold` / `unhold` / `show` / `policy` /
+  `depends` / `rdepends` / `download` 等命令的包名支持 `*`、`?`、`[]` 通配符，
+  会按仓库索引和已安装数据库展开，例如 `sudo apm remove 'amber-*'`。
+  建议给模式加引号，避免被 shell 按当前目录的文件提前展开。
 - 下载时会显示任务序号、进度条、百分比、速度、已用服务器数和连接数；
   没有 TTY 或设置 `APM_NO_PROGRESS=1` 时退回普通日志。
 - aria2 已是包依赖；下载器优先 aria2c，代码仍保留没有 aria2c 时的 curl 兜底。

@@ -116,6 +116,9 @@ echo "fake ace-init for $PACKAGE_NAME" > "$APM_TEST_INIT_MARKER"
 exit 0
 EOF
 chmod +x "$d/var/lib/apm/fake-base/files/bin/ace-init"
+# 模拟 umask 002 打出来的 deb：顶层目录是 0775、时间戳是打包时间
+chmod 0775 "$d/var" "$d/var/lib"
+touch -d '2021-06-07 08:09:10' "$d/var" "$d/var/lib"
 make_deb "$REPO/pool/fake-base_1.0_all.deb" fake-base 1.0 "" "$d"
 
 # ---- fake-app 1.0（依赖 base） ----
@@ -132,6 +135,10 @@ Name=Fake App
 Icon=/var/lib/apm/apm/files/ace-env/var/lib/apm/fake-app/files/core/icon.png
 Exec=apm run fake-app /opt/fake/fake-app
 EOF
+chmod 0775 "$d/var" "$d/var/lib"
+touch -d '2021-06-07 08:09:10' "$d/var" "$d/var/lib"
+# 新目录仍要沿用包内权限（不能一律按 umask 生成）
+chmod 0750 "$d/var/lib/apm/fake-app"
 make_deb "$REPO/pool/fake-app_1.0_all.deb" fake-app 1.0 "fake-base" "$d"
 
 # ---- fake-app 2.0（升级：去掉 only-in-1.0，新增 only-in-2.0） ----
@@ -164,7 +171,20 @@ make_deb "$REPO/pool/fake-addon_1.0_all.deb" fake-addon 1.0 "fake-base" "$d"
 d="$(pkg_data evil-path)"
 mkdir -p "$d/usr/bin"
 printf 'evil\n' > "$d/usr/bin/apm-evil"
+chmod 0775 "$d/usr" "$d/usr/bin"
+touch -d '2021-06-07 08:09:10' "$d/usr" "$d/usr/bin"
 make_deb "$REPO/pool/evil-path_1.0_all.deb" evil-path 1.0 "" "$d"
+
+# ---- big-app（大 payload：解包必须流式，不能把 data.tar 解压到 TMPDIR） ----
+# data.tar 解压后 16 MiB；旧实现会在 TMPDIR 里生成同样大的临时 tar，
+# 而多数发行版 /tmp 是 tmpfs，装大软件（如 wps-office 解压后约 3 GiB）时会把内存打爆。
+d="$(pkg_data big-app)"
+mkdir -p "$d/var/lib/apm/big-app/files/core"
+for i in $(seq -w 0 15); do
+    head -c 1048576 /dev/zero > "$d/var/lib/apm/big-app/files/core/blob-$i"
+done
+make_deb "$REPO/pool/big-app_1.0_all.deb" big-app 1.0 "" "$d"
+rm -rf "$WORK/data/big-app"
 
 # ---------------------------------------------------------------------------
 # 假仓库索引 + aptss 服务配置
@@ -232,10 +252,10 @@ run_apm() {
         APM_SPARK_URL="file://$SPARK" \
         APM_HOME_DIRS="$HOMES" \
         APM_NO_TRIGGERS=1 \
-        APM_DEBUG=0 \
+        APM_DEBUG="${APM_DEBUG:-0}" \
         APM_BASE_INIT_FORCE=1 \
         APM_TEST_INIT_MARKER="$WORK/init.marker" \
-        APM_DOWNLOAD_ENGINE=curl \
+        APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-curl}" \
         bash "$APM_MAIN" "$@" 2>&1
 }
 state() { printf '%s\n' "$ROOT/var/lib/apm"; }
@@ -281,9 +301,12 @@ assert_file "$(state)/apm-conf/db/legacy-marker" "旧 db 目录迁移到 apm-con
 assert_file "$(state)/apm-conf/lists/legacy-marker" "旧 lists 目录迁移到 apm-conf"
 assert_file "$(state)/apm-conf/cache/legacy-marker" "旧 cache 目录迁移到 apm-conf"
 assert_no_file "$ROOT/var/lib/apm/db" "旧 db 目录已移除"
-assert_contains "apm update 成功" "$out" "InRelease 签名校验通过"
+assert_contains "apm update 成功" "$out" "校验 InRelease 签名"
 assert_contains "读取 aptss 服务配置" "$out" "获取星火服务配置"
 assert_contains "索引更新完成" "$out" "仓库索引已更新"
+assert_contains "步骤：获取 InRelease" "$out" "获取 InRelease"
+assert_contains "步骤：下载索引" "$out" "下载索引 Packages.xz"
+assert_contains "步骤：解压索引" "$out" "解压索引"
 assert_file "$(state)/apm-conf/lists/Packages" "索引文件已保存"
 assert_file "$SPARK/apt-fast.conf" "服务配置已缓存"
 assert_eq "Packages 对普通用户可读" "644" "$(stat -c %a "$(state)/apm-conf/lists/Packages")"
@@ -307,6 +330,9 @@ assert_contains "本地配置覆盖 split" "$out" "split=6"
 assert_contains "本地配置覆盖 maxnum" "$out" "maxnum=9"
 assert_contains "本地配置未写的 key 沿用服务端" "$out" "retry=1"
 assert_contains "本地 MIRRORS 生效" "$out" "local-mirror.example"
+# 下载类命令（不经过 apm update）也必须应用缓存的配置，而不是一直用内置默认值
+out="$( cd "$WORK" && APM_DEBUG=1 run_apm download --dry-run --print-uris fake-app )"
+assert_contains "下载时应用本地配置覆盖" "$out" "split=6"
 rm -f "$ROOT/etc/apm/apt-fast.conf"
 
 # ===========================================================================
@@ -318,10 +344,35 @@ assert_contains "安装计划包含依赖" "$out" "fake-base"
 assert_contains "安装前询问确认" "$out" "是否继续"
 assert_no_file "$(state)/fake-app" "未确认时不安装应用"
 assert_no_file "$(state)/fake-base" "未确认时不安装依赖"
+# 安装根目录（真实系统的 /）自身的属性不能被写入：SELinux 系统上把 /
+# 标成 var_lib_t 会让 rootless podman 无法 remount /（Gitee #IKZINR）。
+# staging 里的 /var、/var/lib 等目录可能是 0775 且带着打包时间，合并时也不能
+# 覆盖宿主机已有目录的权限和时间戳（Gitee #IKZA26）。
+chmod 750 "$ROOT"
+chmod 751 "$ROOT/var"
+chmod 700 "$ROOT/var/lib"
+touch -d '2020-01-02 03:04:05' "$ROOT" "$ROOT/var" "$ROOT/var/lib"
 out="$(run_apm install -y fake-app)"
+assert_eq "安装不改动安装根目录权限" "750" "$(stat -c %a "$ROOT")"
+assert_eq "安装不改动安装根目录时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT" | cut -d. -f1)"
+assert_eq "安装不改动 /var 权限" "751" "$(stat -c %a "$ROOT/var")"
+assert_eq "安装不改动 /var 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/var" | cut -d. -f1)"
+assert_eq "安装不改动 /var/lib 权限" "700" "$(stat -c %a "$ROOT/var/lib")"
+assert_eq "安装不改动 /var/lib 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/var/lib" | cut -d. -f1)"
 assert_contains "安装 fake-app" "$out" "安装 fake-app 1.0"
 assert_contains "先安装依赖 fake-base" "$out" "安装 fake-base 1.0"
+assert_contains "解包前提示校验" "$out" "校验 fake-base 的包内容"
+assert_contains "解包前提示解包" "$out" "解包 fake-base"
+# 先把整批包下载完，再按依赖顺序安装
+last_dl="$(printf '%s\n' "$out" | grep -n '下载 ' | tail -1 | cut -d: -f1)"
+first_inst="$(printf '%s\n' "$out" | grep -n '安装 fake-base 1.0' | head -1 | cut -d: -f1)"
+if [ -n "$last_dl" ] && [ -n "$first_inst" ] && [ "$last_dl" -lt "$first_inst" ]; then
+    pass
+else
+    fail "下载与安装顺序不对（最后下载在第 ${last_dl:-?} 行，首次安装在第 ${first_inst:-?} 行）"
+fi
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "应用文件已安装"
+assert_eq "新目录沿用包内权限" "750" "$(stat -c %a "$(state)/fake-app")"
 legacy_icon_link="$(state)/apm/files/ace-env/var/lib/apm/fake-app"
 assert_eq "旧版 Icon 路径已有兼容软链" "$ROOT/var/lib/apm/fake-app" "$(readlink "$legacy_icon_link")"
 assert_file "$(state)/fake-base/files/ace-env.tar.xz" "base 包 rootfs 保留（测试模式跳过 init）"
@@ -357,6 +408,11 @@ out="$(run_apm install fake-app)"
 assert_contains "重复安装提示已是最新" "$out" "已是最新版本"
 out="$(run_apm reinstall -y fake-app)"
 assert_contains "reinstall 重新安装" "$out" "重新安装 1.0"
+# 并行下载路径（一个 aria2 进程 + 批量提交/查询）：清掉缓存让两个包都要重新下载
+rm -f "$(state)/apm-conf/cache/"*.deb
+out="$(APM_DOWNLOAD_ENGINE=aria2 APM_DEBUG=1 run_apm reinstall -y fake-app fake-base)"
+assert_contains "并行下载路径生效" "$out" "并行下载"
+assert_contains "并行下载后重装成功" "$out" "重新安装 1.0"
 
 # ===========================================================================
 # 4. addon 安装/卸载（登记文件在 base 目录里，靠文件清单清理）
@@ -377,11 +433,39 @@ out="$(run_apm install -y evil-path)"
 assert_contains "越界包被拒绝" "$out" "试图写入包目录之外"
 assert_no_file "$ROOT/usr/bin/apm-evil" "越界文件未写入"
 assert_not_contains "拒绝时不写数据库" "$(run_apm list --installed)" "evil-path"
+# --force-outside-paths 写入 /usr 时同样不能改动宿主已有目录的属性
+mkdir -p "$ROOT/usr/bin"
+chmod 755 "$ROOT/usr" "$ROOT/usr/bin"
+touch -d '2020-01-02 03:04:05' "$ROOT/usr"
 out="$(run_apm install -y --force-outside-paths evil-path)"
 assert_contains "强制安装成功" "$out" "安装 evil-path 1.0"
 assert_file "$ROOT/usr/bin/apm-evil" "强制安装写入越界路径"
+assert_eq "强制安装不改动 /usr 权限" "755" "$(stat -c %a "$ROOT/usr")"
+assert_eq "强制安装不改动 /usr 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/usr" | cut -d. -f1)"
+assert_eq "强制安装不改动 /usr/bin 权限" "755" "$(stat -c %a "$ROOT/usr/bin")"
 run_apm remove -y evil-path >/dev/null
 assert_no_file "$ROOT/usr/bin/apm-evil" "卸载时删除越界文件"
+
+# ===========================================================================
+# 5.1 大包解包必须流式：不能把 data.tar 解压到 TMPDIR
+#     （多数发行版 /tmp 是 tmpfs，整包解压等于把包内容塞进内存）
+# ===========================================================================
+# 用 RLIMIT_FSIZE 给单文件大小加个上限：流式实现只写 1 MiB 的包内文件和
+# 很小的清单；旧实现会在 TMPDIR 里解出 16 MiB 的临时 tar，直接写失败。
+big_tmpdir="$WORK/tmpdir-big"
+mkdir -p "$big_tmpdir"
+if ( ulimit -f 4096; TMPDIR="$big_tmpdir" run_apm install -y big-app ) > "$WORK/big-app.out" 2>&1; then
+    pass
+else
+    fail "大包安装失败：解包时把 data.tar 解压到了 TMPDIR（/tmp 常为 tmpfs，会打爆内存）"
+fi
+out="$(cat "$WORK/big-app.out")"
+assert_contains "安装 big-app" "$out" "安装 big-app 1.0"
+assert_file "$(state)/big-app/files/core/blob-00" "大包文件已安装"
+assert_eq "大包文件大小正确" "1048576" "$(stat -c %s "$(state)/big-app/files/core/blob-00")"
+assert_eq "TMPDIR 里没有大文件" "" "$(find "$big_tmpdir" -type f -size +4M -print -quit)"
+run_apm remove -y big-app >/dev/null
+assert_no_file "$(state)/big-app" "大包卸载后目录已删除"
 
 # ===========================================================================
 # 6. 升级（旧文件清理 + 版本更新）
@@ -394,6 +478,14 @@ run_apm update >/dev/null
 
 out="$(run_apm upgrade)"
 assert_contains "升级 fake-app 到 2.0" "$out" "升级 1.0 -> 2.0"
+# 升级同样是先下载完再安装
+last_dl="$(printf '%s\n' "$out" | grep -n '下载 ' | tail -1 | cut -d: -f1)"
+first_inst="$(printf '%s\n' "$out" | grep -n '安装 fake-app 2.0' | head -1 | cut -d: -f1)"
+if [ -n "$last_dl" ] && [ -n "$first_inst" ] && [ "$last_dl" -lt "$first_inst" ]; then
+    pass
+else
+    fail "升级时下载与安装顺序不对（最后下载在第 ${last_dl:-?} 行，首次安装在第 ${first_inst:-?} 行）"
+fi
 assert_eq "数据库版本已更新" "2.0" "$(awk '$1=="Version:"{print $2; exit}' "$(state)/apm-conf/db/fake-app/status")"
 assert_file "$(state)/fake-app/files/core/opt/fake/only-in-2.0" "新版本文件已安装"
 assert_no_file "$(state)/fake-app/files/core/opt/fake/only-in-1.0" "旧版本文件已清理"
@@ -443,6 +535,49 @@ assert_no_file "$HOMES/.apm/fake-app" "用户目录 ~/.apm/<pkg> 已清理"
 out="$(run_apm autoremove)"
 assert_contains "autoremove 清理自动依赖" "$out" "卸载 fake-base"
 assert_eq "已安装列表为空" "Listing..." "$(run_apm list --installed)"
+
+# ===========================================================================
+# 8.1 包名通配符：install/remove/查询等命令支持 * ? []（建议加引号）
+# ===========================================================================
+out="$(run_apm install -y 'fake-a*')"
+assert_contains "通配符安装 fake-app" "$out" "安装 fake-app 2.0"
+assert_contains "通配符安装 fake-addon" "$out" "安装 fake-addon 1.0"
+assert_file "$(state)/fake-app" "通配符安装应用"
+assert_file "$(state)/fake-addon" "通配符安装 addon"
+
+installed_before="$(run_apm list --installed)"
+out="$(run_apm install -y 'no-such-*')"
+assert_contains "安装时无匹配包给出提示" "$out" "没有匹配的软件包: no-such-*"
+assert_eq "无匹配时不改变已安装列表" "$installed_before" "$(run_apm list --installed)"
+
+out="$(run_apm install -y 'fake-app*=1.0')"
+assert_contains "通配符+版本按展开后的包名校验" "$out" "仓库里没有 fake-app 的版本 1.0"
+
+assert_contains "show 支持通配符" "$(run_apm show 'fake-app*')" "Package: fake-app"
+assert_contains "policy 支持 * 通配符" "$(run_apm policy 'fake-app*')" "fake-app:"
+assert_contains "policy 支持 ? 通配符" "$(run_apm policy 'fake-ap?')" "fake-app:"
+assert_contains "policy 支持 [] 通配符" "$(run_apm policy 'fake-[ab]*')" "fake-addon:"
+assert_contains "depends 支持通配符" "$(run_apm depends 'fake-app*')" "fake-base"
+assert_contains "rdepends 支持通配符" "$(run_apm rdepends 'fake-b*')" "fake-app"
+assert_contains "download 支持通配符" \
+    "$( cd "$WORK" && run_apm download --dry-run --print-uris 'fake-a*' )" "fake-app_2.0_all.deb"
+out="$(run_apm upgrade 'fake-*')"
+assert_contains "upgrade 支持通配符" "$out" "fake-app 已是最新版本"
+
+run_apm hold 'fake-*' >/dev/null
+assert_eq "hold 支持通配符" "1" "$(awk '$1=="Held:"{print $2}' "$(state)/apm-conf/db/fake-app/status")"
+run_apm unhold 'fake-*' >/dev/null
+assert_eq "unhold 支持通配符" "0" "$(awk '$1=="Held:"{print $2}' "$(state)/apm-conf/db/fake-app/status")"
+
+out="$(run_apm remove -y 'fake-*')"
+assert_contains "通配符卸载 fake-app" "$out" "卸载 fake-app"
+assert_contains "通配符卸载 fake-addon" "$out" "卸载 fake-addon"
+assert_no_file "$(state)/fake-app" "通配符卸载后应用目录已删除"
+assert_no_file "$(state)/fake-addon" "通配符卸载后 addon 目录已删除"
+assert_eq "通配符卸载后没有残留包" "Listing..." "$(run_apm list --installed)"
+
+out="$(run_apm remove -y 'no-such-*')"
+assert_contains "卸载时无匹配包给出提示" "$out" "没有匹配的软件包: no-such-*"
 
 # ===========================================================================
 # 9. ssinstall / ssaudit（本地 deb 校验）
@@ -503,6 +638,12 @@ assert_contains "debug 打印主机信息" "$out" "== 主机 =="
 assert_contains "debug 打印 APM 信息" "$out" "== APM =="
 assert_contains "debug 打印仓库地址" "$out" "仓库地址"
 assert_not_contains "debug 不再进入交互环境" "$out" "apt "
+out="$(APM_TEST_LANG=en run_apm debug)"
+assert_contains "debug 英文主机信息" "$out" "== Host =="
+assert_contains "debug 英文仓库地址" "$out" "Repository:"
+assert_contains "debug 英文下载参数" "$out" "Download params:"
+assert_contains "debug 英文权限" "$out" "Privileges:"
+assert_not_contains "debug 英文输出不含中文标签" "$out" "仓库地址"
 
 # ===========================================================================
 # 11. 迁移（旧管理环境 → 新布局）
@@ -628,6 +769,52 @@ out="$(APM_ROOT="$MULTI" bash -c '
     apm_repo_sha256 multi-version
 ' -- "$REPO_ROOT")"
 assert_eq "校验哈希来自最新候选" "new-hash" "$out"
+out="$(APM_ROOT="$MULTI" bash -c '
+    source "$1/src/usr/libexec/apm/apm-lib.sh"
+    source "$1/src/usr/libexec/apm/apm-repo.sh"
+    printf "%s|%s|%s|%s|%s\n" \
+        "$(apm_repo_version multi-version 1.9)" \
+        "$(apm_repo_depends multi-version 1.9)" \
+        "$(apm_repo_sha256 multi-version 1.9)" \
+        "$(apm_repo_filename multi-version 1.9)" \
+        "$(apm_repo_size multi-version 1.9)"
+' -- "$REPO_ROOT")"
+assert_eq "显式旧版本的版本、依赖、哈希、路径和大小一致" \
+    "1.9|dep-old|old-hash|./pool/old.deb|10" "$out"
+
+# 实际安装验证：默认选最新，显式降级/通配符指定版本，再回到最新候选。
+PINREPO="$WORK/pin-repo"
+PINROOT="$WORK/pin-root"
+mkdir -p "$PINREPO/pool"
+d="$(pkg_data version-choice)"
+for version in 1.0 2.0; do
+    printf '%s\n' "$version" > "$d/var/lib/apm/version-choice/version.txt"
+    make_deb "$PINREPO/pool/version-choice_${version}_all.deb" version-choice "$version" "" "$d"
+done
+(REPO="$PINREPO"; rebuild_repo)
+pin_query() {
+    env -u APM_STATE_DIR -u APM_CONF_DIR \
+        APM_ROOT="$PINROOT" APM_REPO_URL="file://$PINREPO" \
+        APM_LANG=en APM_INSECURE=1 APM_SPARK_URL="file://$SPARK" \
+        APM_NO_TRIGGERS=1 APM_DOWNLOAD_ENGINE=curl \
+        bash "$APM_MAIN" "$@" 2>&1
+}
+pin_query install -y version-choice > "$WORK/pin-install.out"
+assert_eq "乱序索引默认安装最高版本" "2.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+pin_query install -y version-choice=1.0 > "$WORK/pin-install.out"
+assert_eq "显式旧版本实际安装对应 payload" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+assert_eq "显式旧版本数据库记录一致" "1.0" \
+    "$(awk '$1=="Version:"{print $2; exit}' "$PINROOT/var/lib/apm/apm-conf/db/version-choice/status")"
+pin_query upgrade > "$WORK/pin-install.out"
+assert_eq "降级后 upgrade 回到最高候选" "2.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+pin_query install -y 'version-*=1.0' > "$WORK/pin-install.out"
+assert_eq "通配符指定版本实际安装旧版本" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+if pin_query install -y version-choice=9.9 > "$WORK/pin-install.out"; then
+    fail "不存在的显式版本应返回失败"
+else
+    pass
+fi
+assert_eq "不存在的显式版本不改动已安装内容" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
 
 # ===========================================================================
 # 14. convert 生成的 Icon 路径 + desktop-fix 修复历史坏路径
@@ -706,6 +893,58 @@ assert_eq "desktop-fix 不改动正确的 files/core/ 路径" \
 assert_eq "desktop-fix 不改动系统图标路径" \
     "Icon=/usr/share/icons/hicolor/512x512/apps/qq.png" \
     "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/host.desktop")"
+
+# ===========================================================================
+# 14. 帮助信息：默认只列常用命令，高级命令/ssinstall/ssaudit/彩蛋进 --help-all
+# ===========================================================================
+help_out="$(run_apm --help)"
+assert_contains "默认帮助包含常用安装命令" "$help_out" "install <包>"
+assert_contains "默认帮助包含运行命令" "$help_out" "run <包>"
+assert_contains "默认帮助提示 --help-all" "$help_out" "--help-all"
+assert_not_contains "默认帮助不展开 ssinstall" "$help_out" "ssinstall"
+assert_not_contains "默认帮助不展开 ssaudit" "$help_out" "ssaudit"
+assert_not_contains "默认帮助不展开 autoremove" "$help_out" "autoremove"
+assert_not_contains "默认帮助不展开彩蛋" "$help_out" "彩蛋"
+all_help="$(run_apm --help-all)"
+assert_contains "--help-all 包含 reinstall" "$all_help" "reinstall"
+assert_contains "--help-all 包含 autoremove" "$all_help" "autoremove"
+assert_contains "--help-all 包含 ssinstall" "$all_help" "ssinstall"
+assert_contains "--help-all 包含 ssaudit" "$all_help" "ssaudit"
+assert_contains "--help-all 包含彩蛋" "$all_help" "彩蛋"
+assert_eq "直接运行 apm 等价于 --help" "$help_out" "$(run_apm)"
+
+# 进度条隐藏光标后，正常收尾和 Ctrl+C/异常退出都必须把光标显示回来
+cursor_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    APM_CURSOR_HIDDEN=1
+    _apm_cursor_show
+    printf " flag=%s" "$APM_CURSOR_HIDDEN"
+' 2>&1)"
+assert_contains "光标恢复输出显示序列" "$cursor_out" "?25h"
+assert_contains "光标恢复后状态清零" "$cursor_out" "flag=0"
+trap_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_dl_progress_enabled() { return 0; }
+    _apm_cursor_hide
+    exit 0
+' 2>&1)"
+assert_contains "退出时 EXIT trap 恢复光标" "$trap_out" "?25h"
+int_out="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_dl_progress_enabled() { return 0; }
+    _apm_cursor_hide
+    kill -INT $$
+    sleep 1
+    echo still-running
+' 2>&1)"
+assert_contains "Ctrl+C 时恢复光标" "$int_out" "?25h"
+assert_not_contains "Ctrl+C 后不再继续执行" "$int_out" "still-running"
+noshow="$(bash -c '
+    . "'"$REPO_ROOT"'/src/usr/libexec/apm/apm-lib.sh"
+    _apm_cursor_hide
+    printf "%s" "$APM_CURSOR_HIDDEN"
+' 2>/dev/null)"
+assert_eq "非 TTY 不隐藏光标" "0" "$noshow"
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

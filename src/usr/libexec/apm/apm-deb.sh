@@ -44,40 +44,34 @@ apm_deb_member_lookup() { # deb 名称前缀 -> 第一个匹配的成员行
         END { if (found) print line; exit(found ? 0 : 1) }'
 }
 
-# 取出成员到文件
-apm_deb_member_extract() { # deb 成员名 输出文件
-    local deb="$1" name="$2" out="$3" line off size
-    line="$(apm_deb_members "$deb" | awk -v n="$name" '
-        $1 == n && !found { line = $0; found = 1 }
-        END { if (found) print line }')"
-    [ -n "$line" ] || return 1
-    off="$(printf '%s\n' "$line" | awk '{print $2}')"
-    size="$(printf '%s\n' "$line" | awk '{print $3}')"
-    dd if="$deb" of="$out" bs=1M skip="$off" count="$size" iflag=skip_bytes,count_bytes 2>/dev/null || return 1
-    [ "$(wc -c < "$out" | tr -d ' ')" = "$size" ] || return 1
-}
-
-# 把任意压缩格式的成员转成普通 tar 文件
-_apm_deb_member_to_tar() { # 成员名 输入 输出
-    local name="$1" in="$2" out="$3"
-    case "$name" in
-        *.xz) xz -dc "$in" > "$out" ;;
-        *.gz) gzip -dc "$in" > "$out" ;;
-        *.bz2) bzip2 -dc "$in" > "$out" ;;
-        *.zst) zstd -dcq "$in" > "$out" ;;
-        *) cp -f "$in" "$out" ;;
+# 把任意压缩格式的成员流解成 tar 流（stdin -> stdout）
+_apm_deb_member_decode() { # 成员名
+    case "$1" in
+        *.xz) xz -dc ;;
+        *.gz) gzip -dc ;;
+        *.bz2) bzip2 -dc ;;
+        *.zst) zstd -dcq ;;
+        *) cat ;;
     esac
 }
 
-_apm_deb_member_plain_tar() { # deb 成员名前缀 临时目录 -> 输出 tar 文件路径
-    local deb="$1" prefix="$2" workdir="$3" line mname
+# 流式输出 deb 成员的（解压后的）tar：直接从 deb 里按 ar 偏移 dd 出成员再解压。
+#
+# 注意不要改成“先解压成临时 tar 文件再处理”：大包解压后有几 GB
+# （例如 wps-office 的 data.tar 约 3 GB），而多数发行版的 /tmp 是 tmpfs，
+# 落盘等于把整个包塞进内存，安装大软件时既慢又会把内存/swap 打爆（OOM）。
+_apm_deb_member_stream() { # deb 成员名前缀
+    local deb="$1" prefix="$2" line mname off size
+    local -a st
     line="$(apm_deb_member_lookup "$deb" "$prefix")" || return 1
-    [ -n "$line" ] || return 1
-    mname="$(printf '%s\n' "$line" | awk '{print $1}')"
-    mkdir -p "$workdir" || return 1
-    apm_deb_member_extract "$deb" "$mname" "$workdir/member.orig" || return 1
-    _apm_deb_member_to_tar "$mname" "$workdir/member.orig" "$workdir/member.tar" || return 1
-    printf '%s\n' "$workdir/member.tar"
+    mname="${line%% *}"
+    off="$(printf '%s\n' "$line" | awk '{print $2}')"
+    size="$(printf '%s\n' "$line" | awk '{print $3}')"
+    [ -n "$mname" ] && [ -n "$off" ] && [ -n "$size" ] || return 1
+    dd if="$deb" bs=1M iflag=skip_bytes,count_bytes skip="$off" count="$size" 2>/dev/null |
+        _apm_deb_member_decode "$mname"
+    st=("${PIPESTATUS[@]}")
+    [ "${st[0]}" -eq 0 ] && [ "${st[1]}" -eq 0 ]
 }
 
 # 规范化 tar 路径：去掉 ./ 前缀和末尾 /，丢弃根目录
@@ -93,16 +87,12 @@ _apm_norm_entries() { # 从 stdin 读路径，输出规范化路径
 
 # control 文件内容
 apm_deb_control() {
-    local deb="$1" workdir tarfile rc
-    workdir="$(mktemp -d "${TMPDIR:-/tmp}/apm-deb.XXXXXX")" || return 1
-    if ! tarfile="$(_apm_deb_member_plain_tar "$deb" control.tar "$workdir")"; then
-        rm -rf -- "$workdir"
-        return 1
-    fi
-    tar -xOf "$tarfile" ./control 2>/dev/null || tar -xOf "$tarfile" control 2>/dev/null
-    rc=$?
-    rm -rf -- "$workdir"
-    return $rc
+    local deb="$1"
+    local -a st
+    _apm_deb_member_stream "$deb" control.tar 2>/dev/null | tar -xOf - ./control 2>/dev/null
+    st=("${PIPESTATUS[@]}")
+    [ "${st[0]}" -eq 0 ] && [ "${st[1]}" -eq 0 ] && return 0
+    _apm_deb_member_stream "$deb" control.tar 2>/dev/null | tar -xOf - control 2>/dev/null
 }
 
 # 取 control 字段（自动拼接续行）
@@ -116,14 +106,10 @@ apm_deb_control_field() { # deb 字段
 
 # data.tar 内的所有路径（规范化）
 apm_deb_data_entries() { # deb
-    local deb="$1" workdir tarfile
-    workdir="$(mktemp -d "${TMPDIR:-/tmp}/apm-deb.XXXXXX")" || return 1
-    if ! tarfile="$(_apm_deb_member_plain_tar "$deb" data.tar "$workdir")"; then
-        rm -rf -- "$workdir"
-        return 1
-    fi
-    tar -tf "$tarfile" 2>/dev/null | _apm_norm_entries
-    rm -rf -- "$workdir"
+    local -a st
+    _apm_deb_member_stream "$1" data.tar 2>/dev/null | tar -tf - 2>/dev/null | _apm_norm_entries
+    st=("${PIPESTATUS[@]}")
+    [ "${st[0]}" -eq 0 ] && [ "${st[1]}" -eq 0 ]
 }
 
 # 判断路径（类型 d=目录 l=符号链接 -=其他）是否允许写入
@@ -151,21 +137,29 @@ _apm_path_allowed() { # 类型 路径 包名
 
 # 解包到 staging 并校验路径。越界路径输出到 stdout，文件清单写入 $4。
 # 返回 1 表示 deb 结构损坏/含有非法路径（此时不会写入系统）。
+#
+# data.tar 全程按流处理（解压 -> tar，不落临时 tar 文件），所以内存占用与
+# 软件包大小无关；代价是压缩成员要读两遍：一遍列成员名校验路径，一遍解到 staging。
 apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
     local deb="$1" pkg="$2" staging="$3" listfile="$4"
-    local workdir tarfile entries p type bad line
+    local entries p type bad line
+    local -a st
     : > "$listfile" || return 1
 
-    workdir="$(mktemp -d "${TMPDIR:-/tmp}/apm-deb.XXXXXX")" || return 1
-    if ! tarfile="$(_apm_deb_member_plain_tar "$deb" data.tar "$workdir")"; then
-        rm -rf -- "$workdir"
+    # 成员名单跟着文件清单放在数据目录（磁盘）而不是 TMPDIR：
+    # 文件多的大包名单也有几 MB，不该占用可能位于内存里的 /tmp。
+    entries="${listfile}.entries"
+
+    # 校验/解包大包要几秒到几十秒，先告诉用户当前在做什么
+    log.info "$(printf "$(apm_tk install.verifying "校验 %s 的包内容（路径检查）..." "Verifying the contents of %s (path check)...")" "$pkg")"
+
+    # 第一遍：列出 data.tar 成员名（流式解压，只存名字）
+    _apm_deb_member_stream "$deb" data.tar 2>/dev/null | tar -tf - 2>/dev/null | _apm_norm_entries > "$entries"
+    st=("${PIPESTATUS[@]}")
+    if [ "${st[0]}" -ne 0 ] || [ "${st[1]}" -ne 0 ]; then
+        rm -f -- "$entries"
         return 1
     fi
-    entries="$workdir/entries"
-    tar -tf "$tarfile" 2>/dev/null | _apm_norm_entries > "$entries" || {
-        rm -rf -- "$workdir"
-        return 1
-    }
 
     # 先做成员名检查：绝对路径、.. 分量直接拒绝
     bad=0
@@ -177,17 +171,20 @@ apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
         [ "$bad" = "1" ] && { printf 'unsafe path: %s\n' "$p"; break; }
     done < "$entries"
     if [ "$bad" = "1" ]; then
-        rm -rf -- "$workdir"
+        rm -f -- "$entries"
         return 1
     fi
 
+    # 第二遍：流式解压到 staging（staging 不在系统路径上，校验通过才会写入系统）
+    log.info "$(printf "$(apm_tk install.unpacking "解包 %s ..." "Unpacking %s ...")" "$pkg")"
     rm -rf -- "$staging"
-    mkdir -p "$staging" || { rm -rf -- "$workdir"; return 1; }
-    if ! tar -xf "$tarfile" -C "$staging" --no-same-owner 2>/dev/null; then
-        rm -rf -- "$workdir"
+    mkdir -p "$staging" || { rm -f -- "$entries"; return 1; }
+    _apm_deb_member_stream "$deb" data.tar 2>/dev/null | tar -xf - -C "$staging" --no-same-owner 2>/dev/null
+    st=("${PIPESTATUS[@]}")
+    rm -f -- "$entries"
+    if [ "${st[0]}" -ne 0 ] || [ "${st[1]}" -ne 0 ]; then
         return 1
     fi
-    rm -rf -- "$workdir"
 
     # 从实际解包结果取类型，做路径白名单检查并生成文件清单
     while IFS=$'\t' read -r type p; do

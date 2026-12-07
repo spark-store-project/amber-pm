@@ -51,42 +51,28 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.0.3
+APM - Amber Package Manager 2.0.9
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
 
 Commands:
-  install <pkg>...         Install packages (also accepts local .deb paths)
-  reinstall <pkg>...       Reinstall packages
-  remove <pkg>...          Remove packages (and dependents, after confirmation)
-  autoremove [<pkg>...]    Remove no-longer-needed dependencies
-  update                   Refresh the repository index (including Spark config)
-  upgrade                  Upgrade all upgradable packages
-  hold / unhold <pkg>...   Hold / unhold package versions
-  list                     List packages
-  search <keyword>         Search packages
-  show <pkg>...            Show package information
-  policy <pkg>...          Show installed/candidate versions
-  depends / rdepends <pkg>...  Show dependencies / reverse dependencies
-  download <pkg>...        Download packages to the current directory
-  clean                    Clean the download cache
-  migrate                  Migrate from the legacy management environment
-  debug                    Print host and APM diagnostic information
-
-  launch <package> [args...]        Launch a package via its app launcher
+  install <pkg>[=<ver>]...  Install packages (also accepts local .deb paths)
+  remove <pkg>...           Remove packages (removes dependents too, after confirmation)
+  update                    Refresh repository index (including Spark service config)
+  upgrade                   Upgrade all upgradable packages
+  list                      List packages
+  search <keyword>          Search packages
+  show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
-  sandbox-run / bwrap-run <package> ...  Sandboxed / bwrap-based execution
-  ssinstall <local deb>    Install a local Spark package (verification required;
-                           intended as the compliant elevation entry point)
-  ssaudit <local deb>      Install a local package even if verification fails
-
-  amber / xmp360 / bronya  Easter eggs
+  launch <package> [args...]           Launch a package via its app launcher
 
   -h, --help        Show this help
-  --help-all        Show full help
+  --help-all        Show full help (all other commands)
   -v, --version     Show APM version
 ```
+
+Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, clean, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs).
 
 ### Native package management (2.0.0+)
 
@@ -112,11 +98,32 @@ Commands:
 
   The local file is never overwritten by `apm update` and takes precedence
   over the downloaded configuration.
+  Options actually honored from apt-fast.conf:
+  - `_SPLITCON` / `_MINSPLITSZ` / `_PIECEALGO` / `_MAXCONPERSRV`: mapped to
+    aria2c `-s` / `--min-split-size` / `--stream-piece-selector` / `-x`;
+  - `_MAX_RETRY`: aria2c `--max-tries` and curl `--retry`;
+  - `--timeout` / `--connect-timeout` inside `_DOWNLOADER`: download timeouts
+    and the retry/stall decision;
+  - `_MAXNUM`: number of packages downloaded concurrently (default 5; set 1
+    to download one at a time);
+  - `MIRRORS=(...)`: parallel downloads of the same file from several mirrors.
+  Everything else (`DOWNLOADBEFORE`, `DLLIST`, `DLDIR`, `APTCACHE`, colors, ...)
+  is ignored. Invalid numbers are ignored with a warning. These settings
+  apply to `apm install` / `upgrade` / `download` too, not only `apm update`.
 - `--force-outside-paths` allows a package to write outside its own directory.
   This is refused by default and is high risk.
 - `apm install` and `apm remove` show the packages (including dependencies and
   versions) that will be installed or removed, then ask for `y/n` confirmation.
   `-y` skips the prompt for scripts and GUI callers.
+- After confirmation, the whole batch of debs is downloaded and verified first,
+  then installed in dependency order; a failed download aborts before anything
+  is installed (no half-installed state). Each package is reported as
+  "verifying contents (path check)", "unpacking", and "installing".
+- Package arguments of `install`, `remove`, `upgrade`, `hold`/`unhold`, `show`,
+  `policy`, `depends`/`rdepends`, and `download` accept `*`, `?`, and `[]`
+  globs. Patterns are expanded against the repository index and installed
+  database, e.g. `sudo apm remove 'amber-*'`. Quote patterns so the shell does
+  not expand them against files in the current directory.
 - Downloads display a progress bar with task index, percentage, speed, server
   count, and connection count. Without a TTY, or with `APM_NO_PROGRESS=1`, APM
   falls back to plain log lines.

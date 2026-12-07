@@ -12,6 +12,86 @@
 # ---------------------------------------------------------------------------
 apm_pkg_root() { printf '%s/var/lib/apm/%s\n' "$APM_ROOT" "$1"; }
 
+# 用户显式指定的版本（apm install <pkg>=<version>）：包名 -> 版本
+declare -A _APM_PIN_VERSION=()
+# 目标版本：显式指定优先，否则用仓库里的候选版本
+_apm_target_version() { # 包名
+    local v="${_APM_PIN_VERSION[$1]:-}"
+    if [ -n "$v" ]; then
+        printf '%s\n' "$v"
+    else
+        apm_repo_version "$1"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 包名通配符（* ? []）
+#
+# install/remove 等命令的包名参数支持 glob，例如：
+#   sudo apm install 'deepin-*'
+#   sudo apm remove 'amber-*'
+# 建议加引号，避免被当前目录里的同名文件提前展开。不含通配符的参数原样返回。
+# ---------------------------------------------------------------------------
+_apm_pkg_has_glob() {
+    case "$1" in
+        *[\*\?\[]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 展开包名通配符：来源 repo / installed / both，结果为每行一个包名（去重）。
+# 任一模式匹配不到包时输出错误并返回 1。
+apm_expand_pkg_patterns() { # 来源 包名...
+    local source="$1"
+    shift
+    [ $# -gt 0 ] || return 0
+
+    local -a universe=()
+    local universe_ready=0
+    local -a unmatched=()
+    local -A seen=()
+    local arg name found
+
+    for arg in "$@"; do
+        if ! _apm_pkg_has_glob "$arg"; then
+            [ "${seen[$arg]:-0}" = "1" ] && continue
+            seen[$arg]=1
+            printf '%s\n' "$arg"
+            continue
+        fi
+
+        # 只在真的用到通配符时才读取索引/数据库
+        if [ "$universe_ready" = "0" ]; then
+            case "$source" in
+                repo) mapfile -t universe < <(apm_repo_names) ;;
+                installed) mapfile -t universe < <(apm_db_list) ;;
+                *) mapfile -t universe < <({ apm_db_list; apm_repo_names; } | sort -u) ;;
+            esac
+            universe_ready=1
+        fi
+
+        found=0
+        for name in "${universe[@]}"; do
+            [ -n "$name" ] || continue
+            # shellcheck disable=SC2053 # 右侧必须保留为 glob 模式
+            [[ "$name" == $arg ]] || continue
+            found=1
+            [ "${seen[$name]:-0}" = "1" ] && continue
+            seen[$name]=1
+            printf '%s\n' "$name"
+        done
+        [ "$found" = "1" ] || unmatched+=("$arg")
+    done
+
+    if [ ${#unmatched[@]} -gt 0 ]; then
+        for arg in "${unmatched[@]}"; do
+            log.error "$(printf "$(apm_t "没有匹配的软件包: %s" "No packages match: %s")" "$arg")"
+        done
+        return 1
+    fi
+    return 0
+}
+
 # 当前登录/所有用户的家目录（卸载时清理 ~/.apm/<包名>）
 apm_home_dirs() {
     if [ -n "${APM_HOME_DIRS:-}" ]; then
@@ -96,7 +176,7 @@ _apm_resolve_dep_item() { # 依赖项
             fi
             # 已安装但不满足约束：尝试用仓库里的新版本满足
             if apm_repo_has_pkg "$name"; then
-                ver="$(apm_repo_version "$name")"
+                ver="$(_apm_target_version "$name")"
                 if _apm_ver_satisfies "$ver" "$op" "$req"; then
                     apm_resolve_pkg "$name" || return 1
                     return 0
@@ -142,9 +222,10 @@ apm_resolve_pkg() { # 包名
     [ -n "$pkg" ] || return 0
     [ "${_APM_RESOLVE_SEEN[$pkg]:-0}" = "1" ] && return 0
     _APM_RESOLVE_SEEN[$pkg]=1
-    local deps predeps
-    deps="$(apm_repo_depends "$pkg")"
-    predeps="$(apm_repo_field "$pkg" Pre-Depends)"
+    local deps predeps want
+    want="${_APM_PIN_VERSION[$pkg]:-}"
+    deps="$(apm_repo_depends "$pkg" "$want")"
+    predeps="$(apm_repo_field "$pkg" Pre-Depends "$want")"
     _apm_resolve_dep_list "$predeps" || return 1
     _apm_resolve_dep_list "$deps" || return 1
     _APM_RESOLVE_ORDER+=("$pkg")
@@ -170,15 +251,15 @@ apm_resolve_targets() { # 包名列表
 # ---------------------------------------------------------------------------
 # 下载
 # ---------------------------------------------------------------------------
-apm_fetch_deb() { # 包名 -> 本地 deb 路径
-    local pkg="$1"
+apm_fetch_deb() { # 包名 [版本] -> 本地 deb 路径
+    local pkg="$1" want="${2:-}"
     local fn sha dest
-    fn="$(apm_repo_filename "$pkg")"
+    fn="$(apm_repo_filename "$pkg" "$want")"
     [ -n "$fn" ] || {
         log.error "$(apm_t "仓库里没有 $pkg" "Package not found in repository: $pkg")"
         return 1
     }
-    sha="$(apm_repo_sha256 "$pkg")"
+    sha="$(apm_repo_sha256 "$pkg" "$want")"
     mkdir -p "$APM_CACHE_DIR"
     dest="$APM_CACHE_DIR/$(basename "$fn")"
 
@@ -192,14 +273,20 @@ apm_fetch_deb() { # 包名 -> 本地 deb 路径
     fi
 
     if ! _apm_dl_progress_enabled; then
-        log.info "下载 $pkg ($(apm_repo_size_human "$pkg"))"
+        log.info "下载 $pkg ($(apm_repo_size_human "$pkg" "$want"))"
     fi
-    local url
-    url="$(apm_repo_pkg_url "$pkg")"
-    apm_download_one "$url" "$dest" "$pkg" "$(apm_repo_size "$pkg")" || {
-        log.error "$(apm_t "下载失败: $url" "Download failed: $url")"
+    local url dl_rc
+    url="$(apm_repo_pkg_url "$pkg" "$want")"
+    apm_download_one "$url" "$dest" "$pkg" "$(apm_repo_size "$pkg" "$want")"
+    dl_rc=$?
+    if [ "$dl_rc" -ne 0 ]; then
+        if [ "$dl_rc" -eq 130 ]; then
+            log.warn "$(apm_t "下载已被中断: $pkg" "Download interrupted: $pkg")"
+            return 130
+        fi
+        log.error "$(apm_t "下载失败: $url（源: ${APM_DL_SOURCES:-未知}）" "Download failed: $url (sources: ${APM_DL_SOURCES:-unknown})")"
         return 1
-    }
+    fi
     if [ -n "$sha" ]; then
         local actual
         actual="$(sha256sum "$dest" | cut -d' ' -f1)"
@@ -210,6 +297,54 @@ apm_fetch_deb() { # 包名 -> 本地 deb 路径
         fi
     fi
     printf '%s\n' "$dest"
+}
+
+# ---------------------------------------------------------------------------
+# 整批下载的整体进度（让进度条反映全部软件包，而不是只看当前文件）
+# ---------------------------------------------------------------------------
+apm_dl_plan_init() { # 包名...
+    local p fn dest size total=0
+    for p in "$@"; do
+        # 已是最新版本且有缓存的不算进下载总量
+        if apm_db_installed "$p" && [ "${APM_REINSTALL:-0}" != "1" ]; then
+            local cur nxt
+            cur="$(apm_db_version "$p")"
+            nxt="$(_apm_target_version "$p")"
+            [ -n "$nxt" ] && [ "$(apm_vercmp "$cur" "$nxt")" = "0" ] && continue
+        fi
+        fn="$(apm_repo_filename "$p" "${_APM_PIN_VERSION[$p]:-}")"
+        [ -n "$fn" ] || continue
+        dest="$APM_CACHE_DIR/$(basename "$fn")"
+        [ -s "$dest" ] && continue
+        size="$(apm_repo_size "$p" "${_APM_PIN_VERSION[$p]:-}")"
+        case "$size" in '' | *[!0-9]*) size=0 ;; esac
+        total=$((total + size))
+    done
+    APM_DL_PLAN_TOTAL="$total"
+    APM_DL_PLAN_DONE=0
+    APM_DL_LAST_PCT=0
+}
+
+# 记一次下载完成的字节数。apm_fetch_deb 跑在子 shell 里，必须由调用方累加。
+apm_dl_plan_account() { # deb 路径
+    [ "${APM_DL_PLAN_TOTAL:-0}" -gt 0 ] || return 0
+    local size
+    size="$(_apm_dl_file_size "$1")"
+    case "$size" in '' | *[!0-9]*) size=0 ;; esac
+    APM_DL_PLAN_DONE=$((APM_DL_PLAN_DONE + size))
+}
+
+# 下载一个包并记入整体进度，路径放在 _APM_DEB_PATH（中断时返回 130）
+_apm_fetch_deb_tracked() { # 包名 [版本]
+    local out rc
+    out="$(apm_fetch_deb "$1" "${2:-}")"
+    rc=$?
+    _APM_DEB_PATH=""
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+        _APM_DEB_PATH="$out"
+        apm_dl_plan_account "$out"
+    fi
+    return "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -266,9 +401,55 @@ apm_base_init() { # 包名
 # 应用 staging 到系统
 # ---------------------------------------------------------------------------
 _apm_apply_staging() { # staging
-    # staging 内所有路径已通过白名单检查
-    cp -a "$1/." "${APM_ROOT}/" || return 1
-    return 0
+    # staging 内所有路径已通过白名单检查。
+    #
+    # 不能写成 `cp -a "$1/." "${APM_ROOT}/"`，也不能只逐个 `cp -a` 顶层子项：
+    # GNU cp 在合并目录时会把 staging 目录自身的属性（模式、属主、时间戳、
+    # SELinux 标签）写到目标目录上。APM_ROOT 默认是 /，而打包环境 umask 002
+    # 时包内 ./var、./var/lib 等目录是 0775、时间戳是打包时间，于是宿主机
+    # 的 /、/var、/var/lib 会被改成 0775 并覆盖 mtime（Gitee #IKZA26）；
+    # SELinux 系统上 / 还会被标成 var_lib_t，rootless podman 无法 remount /
+    # （Gitee #IKZINR）。
+    #
+    # 和 dpkg 一样：宿主机上已存在的目录不再出现在写入的 tar 流里，因此它们
+    # 的权限、属主、时间戳都不会被改写；在其中新建文件时 mtime 由内核自然
+    # 更新。只有缺失的目录才按包内属性创建，文件、软链接等仍用包内属性。
+    local list rc p
+    local -a tar_opts=()
+    if tar --help 2>/dev/null | grep -q -- '--no-selinux'; then
+        # 不让 staging 的 SELinux 标签覆盖目标路径，新路径按策略得到自己的标签
+        tar_opts+=(--no-selinux)
+    fi
+
+    list="$(mktemp "${TMPDIR:-/tmp}/apm-apply.XXXXXX")" || return 1
+    if ! (
+        set -e
+        set -o pipefail
+        cd "$1" || exit 1
+        # 只列出宿主上还不存在的目录（find 保证父目录先于子目录）
+        find . -mindepth 1 -type d -print0 | while IFS= read -r -d '' p; do
+            if [ -d "${APM_ROOT}/${p}" ]; then
+                continue
+            fi
+            printf '%s\0' "$p"
+        done
+        # 文件、软链接、设备节点等，按包内属性覆盖/新建
+        find . -mindepth 1 ! -type d -print0
+    ) > "$list"; then
+        rm -f -- "$list"
+        return 1
+    fi
+
+    (
+        set -o pipefail
+        tar --null --verbatim-files-from --no-recursion \
+            -cf - "${tar_opts[@]}" -C "$1" -T "$list" |
+            tar -xf - "${tar_opts[@]}" -C "${APM_ROOT}/" \
+                --no-overwrite-dir --no-same-owner --preserve-permissions
+    )
+    rc=$?
+    rm -f -- "$list"
+    return "$rc"
 }
 
 # 删除升级后不再存在、且不属于其它包的文件
@@ -388,7 +569,10 @@ apm_install_dep_string() { # 依赖字符串 auto
     _APM_RESOLVE_FAILED=0
     _apm_resolve_dep_list "$1" || true
     [ "$_APM_RESOLVE_FAILED" = "1" ] && return 1
-    local t
+    local t prefetch_rc=0
+    # 先下载依赖包，再按依赖顺序安装
+    _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+    [ "$prefetch_rc" -eq 0 ] || return "$prefetch_rc"
     for t in "${_APM_RESOLVE_ORDER[@]}"; do
         local t_auto=1
         [ "${_APM_RESOLVE_EXPLICIT[$t]:-0}" = "1" ] && t_auto="$2"
@@ -402,8 +586,14 @@ apm_install_dep_string() { # 依赖字符串 auto
 # ---------------------------------------------------------------------------
 apm_install_one_target() { # 包名 auto
     local pkg="$1" auto="$2"
-    local version
-    version="$(apm_repo_version "$pkg")"
+    local version pinned=0 fetch_ver=""
+    version="${_APM_PIN_VERSION[$pkg]:-}"
+    if [ -n "$version" ]; then
+        pinned=1
+        fetch_ver="$version"
+    else
+        version="$(apm_repo_version "$pkg")"
+    fi
     [ -n "$version" ] || {
         log.error "$(apm_t "仓库里没有 $pkg" "Package not found in repository: $pkg")"
         return 1
@@ -419,27 +609,326 @@ apm_install_one_target() { # 包名 auto
         if [ "$inst" = "0" ]; then
             if [ "${APM_REINSTALL:-0}" = "1" ]; then
                 log.info "$(printf "$(apm_tk install.reinstalling "%s: 重新安装 %s" "%s: reinstalling %s")" "$pkg" "$version")"
-                local deb
-                deb="$(apm_fetch_deb "$pkg")" || return 1
+                local deb f_rc
+                _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+                f_rc=$?
+                [ "$f_rc" -eq 0 ] || return "$f_rc"
+                deb="$_APM_DEB_PATH"
                 apm_install_deb "$deb" "$pkg" "$auto" reinstall "$APM_FORCE_OUTSIDE"
                 return $?
             fi
             log.info "$(printf "$(apm_tk install.latest "%s 已是最新版本（%s），跳过" "%s is already the newest version (%s), skipping")" "$pkg" "$version")"
             return 0
         fi
-        if [ "$inst" = "1" ] && [ "$inst_version" != "unknown" ]; then
+        if [ "$pinned" = "0" ] && [ "$inst" = "1" ] && [ "$inst_version" != "unknown" ]; then
             log.warn "$(apm_t "$pkg 已安装更高版本（$inst_version > $version），跳过" "$pkg has a newer version installed ($inst_version > $version), skipping")"
             return 0
         fi
-        log.info "$(printf "$(apm_tk install.upgrading "%s: 升级 %s -> %s" "%s: upgrading %s -> %s")" "$pkg" "$inst_version" "$version")"
-        local deb
-        deb="$(apm_fetch_deb "$pkg")" || return 1
+        if [ "$inst" = "1" ]; then
+            log.info "$(printf "$(apm_t "%s: 降级 %s -> %s" "%s: downgrading %s -> %s")" "$pkg" "$inst_version" "$version")"
+        else
+            log.info "$(printf "$(apm_tk install.upgrading "%s: 升级 %s -> %s" "%s: upgrading %s -> %s")" "$pkg" "$inst_version" "$version")"
+        fi
+        local deb f_rc
+        _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+        f_rc=$?
+        [ "$f_rc" -eq 0 ] || return "$f_rc"
+        deb="$_APM_DEB_PATH"
         apm_install_deb "$deb" "$pkg" "$auto" upgrade "$APM_FORCE_OUTSIDE"
     else
-        local deb
-        deb="$(apm_fetch_deb "$pkg")" || return 1
+        local deb f_rc
+        _apm_fetch_deb_tracked "$pkg" "$fetch_ver"
+        f_rc=$?
+        [ "$f_rc" -eq 0 ] || return "$f_rc"
+        deb="$_APM_DEB_PATH"
         apm_install_deb "$deb" "$pkg" "$auto" install "$APM_FORCE_OUTSIDE"
     fi
+}
+
+# 真正安装时这个目标是否需要下载 deb（判断规则与 apm_install_one_target 一致）
+_apm_target_needs_fetch() { # 包名
+    local pkg="$1" version pinned=0 inst cmp
+    version="${_APM_PIN_VERSION[$pkg]:-}"
+    if [ -n "$version" ]; then
+        pinned=1
+    else
+        version="$(apm_repo_version "$pkg")"
+    fi
+    [ -n "$version" ] || return 1
+    apm_db_installed "$pkg" || return 0
+    [ "${APM_REINSTALL:-0}" = "1" ] && return 0
+    inst="$(apm_db_version "$pkg")"
+    cmp="$(apm_vercmp "$inst" "$version")"
+    [ "$cmp" = "0" ] && return 1
+    # 固定版本（pkg=version）时允许降级重装；否则已装更高版本就跳过
+    [ "$pinned" = "1" ] && return 0
+    [ "$cmp" = "1" ] && [ "$inst" != "unknown" ] && return 1
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 整批下载（沿用 aptss 的架构）：
+#   一个 aria2 RPC 进程按 _MAXNUM 并发下载，任务用 system.multicall 批量提交、
+#   批量查询状态；APM 只负责汇总成一条整体进度。
+# 返回 0 成功；1 有包最终失败；2 无法使用 aria2（调用方回退逐个下载）。
+# ---------------------------------------------------------------------------
+_apm_parallel_fetch() { # 包名...
+    local -a pkgs=("$@")
+    local p ver fn dest sha sz url total=0
+    local -a JOB_PKG=() JOB_URL=() JOB_DEST=() JOB_SIZE=() JOB_SHA=() JOB_VER=()
+    for p in "${pkgs[@]}"; do
+        ver="${_APM_PIN_VERSION[$p]:-}"
+        fn="$(apm_repo_filename "$p" "$ver")"
+        [ -n "$fn" ] || return 1
+        dest="$APM_CACHE_DIR/$(basename "$fn")"
+        sha="$(apm_repo_sha256 "$p" "$ver")"
+        sz="$(apm_repo_size "$p" "$ver")"
+        case "$sz" in '' | *[!0-9]*) sz=0 ;; esac
+        # 缓存里已有且校验通过的直接跳过
+        if [ -s "$dest" ] && { [ -z "$sha" ] || [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ]; }; then
+            continue
+        fi
+        url="$(apm_repo_pkg_url "$p" "$ver")"
+        JOB_PKG+=("$p"); JOB_URL+=("$url"); JOB_DEST+=("$dest")
+        JOB_SIZE+=("$sz"); JOB_SHA+=("$sha"); JOB_VER+=("$ver")
+        total=$((total + sz))
+    done
+    local jobs="${#JOB_PKG[@]}"
+    [ "$jobs" -gt 0 ] || return 0
+
+    local maxjobs="${APM_MAXNUM:-5}"
+    case "$maxjobs" in '' | *[!0-9]*) maxjobs=5 ;; esac
+    [ "$maxjobs" -ge 1 ] || maxjobs=1
+    [ "$maxjobs" -le "$jobs" ] || maxjobs="$jobs"
+    log.debug "并行下载 $jobs 个包（最多 $maxjobs 个并发）"
+
+    local split="${APM_SPLITCON:-8}" maxconn="${APM_MAXCONPERSRV:-1}"
+    case "$split" in '' | *[!0-9]*) split=8 ;; esac
+    case "$maxconn" in '' | *[!0-9]*) maxconn=1 ;; esac
+    [ "$split" -ge 1 ] || split=8
+    [ "$maxconn" -ge 1 ] || maxconn=1
+
+    local log
+    log="$(mktemp "${TMPDIR:-/tmp}/apm-aria2.XXXXXX" 2>/dev/null || echo /dev/null)"
+    _APM_ARIA2_LOG="${log}.aria2"
+    _APM_ARIA2_LOG_OFFSET=0
+    _APM_MIRROR_REPORTED=" "
+    _APM_RPC_LOG="$log"
+    if ! _apm_aria2_start_rpc "$maxjobs"; then
+        [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+        return 2
+    fi
+    local port="$_APM_RPC_PORT" secret="$_APM_RPC_SECRET"
+
+    # 批量提交：一次 system.multicall 把所有 addUri 发过去
+    local body urls_json u d e ua_e opts first=1 i
+    local -a urls=()
+    body='{"jsonrpc":"2.0","id":"apm","method":"system.multicall","params":[['
+    for ((i = 0; i < jobs; i++)); do
+        urls=("${JOB_URL[$i]}")
+        while IFS= read -r u; do
+            [ -n "$u" ] && urls+=("$u")
+        done < <(apm_mirror_urls "${JOB_URL[$i]}" 2>/dev/null)
+        urls_json=""
+        for u in "${urls[@]}"; do
+            urls_json+="${urls_json:+,}\"$(_apm_json_escape "$u")\""
+        done
+        d="$(dirname -- "${JOB_DEST[$i]}")"
+        e="$(basename -- "${JOB_DEST[$i]}")"
+        ua_e="$(_apm_json_escape "aptss/4.x apm/${APM_VERSION:-2}")"
+        opts="{\"dir\":\"$(_apm_json_escape "$d")\",\"out\":\"$(_apm_json_escape "$e")\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"connect-timeout\":\"${APM_CONNECT_TIMEOUT:-30}\",\"timeout\":\"${APM_DL_TIMEOUT:-40}\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
+        [ "$first" = "1" ] || body+=","
+        first=0
+        body+="{\"methodName\":\"aria2.addUri\",\"params\":[\"token:$secret\",[$urls_json],$opts]}"
+    done
+    body+=']]}'
+
+    local resp entry
+    resp="$(_apm_aria2_rpc_raw "$port" "$body")"
+    if [ -z "$resp" ]; then
+        _apm_aria2_stop_rpc
+        [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+        return 2
+    fi
+
+    local -a GIDS=() GID_MISSING=()
+    while IFS= read -r entry; do
+        if [[ "$entry" =~ \"([0-9a-f]{16})\" ]]; then
+            GIDS+=("${BASH_REMATCH[1]}")
+            GID_MISSING+=(0)
+        else
+            GIDS+=("")
+            GID_MISSING+=(1)
+        fi
+    done < <(printf '%s' "$resp" | grep -oE '\["[0-9a-f]{16}"\]|\{"code":[0-9]+[^}]*\}')
+    while [ "${#GIDS[@]}" -lt "$jobs" ]; do
+        GIDS+=("")
+        GID_MISSING+=(1)
+    done
+
+    # 预先拼好批量状态查询（每轮只发一次请求）
+    local status_body='{"jsonrpc":"2.0","id":"apm","method":"system.multicall","params":[['
+    first=1
+    for i in "${!GIDS[@]}"; do
+        [ -n "${GIDS[$i]}" ] || continue
+        [ "$first" = "1" ] || status_body+=","
+        first=0
+        status_body+="{\"methodName\":\"aria2.tellStatus\",\"params\":[\"token:$secret\",\"${GIDS[$i]}\",[\"completedLength\",\"downloadSpeed\",\"status\",\"errorMessage\"]]}"
+    done
+    status_body+=']]}'
+
+    local label
+    label="$(apm_t "总进度" "total")"
+    APM_DL_PLAN_TOTAL=0
+    APM_DL_PLAN_DONE=0
+    APM_DL_TASK_INDEX=1
+    APM_DL_TASK_TOTAL=1
+    _apm_dl_progress_begin "$label" "$total" "" "" 1
+
+    local comp=0 speed=0 done_n=0 fail_n=0 miss=0 line agg_line parsed suffix
+    local last_comp=-1 stall_since=0 now_s stall_timeout
+    stall_timeout=$(( ${APM_DL_TIMEOUT:-40} * (${APM_MAXRETRY:-2} + 1) + 10 ))
+    while :; do
+        resp="$(_apm_aria2_rpc_raw "$port" "$status_body")"
+        [ -n "$resp" ] || break
+
+        parsed="$(
+            printf '%s' "$resp" | awk '
+                function field(s, k,   p, rest, q) {
+                    p = index(s, "\"" k "\":\"")
+                    if (p == 0) return ""
+                    rest = substr(s, p + length(k) + 4)
+                    q = index(rest, "\"")
+                    if (q == 0) return rest
+                    return substr(rest, 1, q - 1)
+                }
+                { txt = txt $0 }
+                END {
+                    n = split(txt, ent, /\],[ \t]*\[/)
+                    for (i = 1; i <= n; i++) {
+                        e = ent[i]
+                        st = field(e, "status")
+                        if (st == "") continue
+                        cl = field(e, "completedLength") + 0
+                        sp = field(e, "downloadSpeed") + 0
+                        comp += cl
+                        spd += sp
+                        if (st == "complete") done++
+                        else if (st == "error" || st == "removed") {
+                            fail++
+                            msg = field(e, "errorMessage")
+                            printf "FAIL %s\n", (msg == "" ? st : msg)
+                        }
+                    }
+                    printf "AGG %d %d %d %d\n", comp, spd, done, fail
+                }
+            '
+        )"
+        agg_line=""
+        while IFS= read -r line; do
+            case "$line" in
+                AGG\ *) agg_line="${line#AGG }" ;;
+                FAIL\ *) log.debug "并行下载失败: ${line#FAIL }" ;;
+            esac
+        done <<< "$parsed"
+        [ -n "$agg_line" ] || break
+        read -r comp speed done_n fail_n <<< "$agg_line"
+
+        # 提交阶段就失败的也算失败
+        miss=0
+        for entry in "${GID_MISSING[@]}"; do
+            [ "$entry" = "1" ] && miss=$((miss + 1))
+        done
+        fail_n=$((fail_n + miss))
+
+        if _apm_dl_progress_enabled; then
+            suffix="$(printf "$(apm_t "完成 %s/%s" "done %s/%s")" "$((done_n + fail_n))" "$jobs")"
+            [ "$fail_n" -gt 0 ] && suffix="${suffix} $(printf "$(apm_t "失败 %s" "failed %s")" "$fail_n")"
+            _apm_dl_render "$label" "$comp" "$total" "" "" 0 "$speed" "$suffix"
+        fi
+
+        [ $((done_n + fail_n)) -ge "$jobs" ] && break
+
+        now_s="$(date +%s)"
+        if [ "$comp" -gt "$last_comp" ]; then
+            last_comp="$comp"
+            stall_since="$now_s"
+        elif [ "$stall_since" -eq 0 ]; then
+            stall_since="$now_s"
+        elif [ $((now_s - stall_since)) -ge "$stall_timeout" ]; then
+            log.warn "$(printf "$(apm_t "已 %s 秒没有任何下载数据，判定源不可用，放弃本批下载" "No data for %ss; giving up on this batch")" "$((now_s - stall_since))")"
+            break
+        fi
+        _apm_scan_aria2_log "$_APM_ARIA2_LOG"
+        sleep 0.2
+    done
+
+    _apm_aria2_stop_rpc
+    if _apm_dl_progress_enabled; then
+        suffix="$(printf "$(apm_t "完成 %s/%s" "done %s/%s")" "$jobs" "$jobs")"
+        _apm_dl_render "$label" "$total" "$total" "" "" 0 0 "$suffix"
+    fi
+    _apm_cursor_show
+    APM_DL_PLAN_TOTAL=0
+    APM_DL_PLAN_DONE=0
+    [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+
+    # 校验结果：缺失/不完整的包改用 curl 兜底重下
+    local -a FAILED=()
+    for ((i = 0; i < jobs; i++)); do
+        dest="${JOB_DEST[$i]}"
+        sha="${JOB_SHA[$i]}"
+        if [ -s "$dest" ] && { [ -z "$sha" ] || [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ]; }; then
+            continue
+        fi
+        rm -f -- "$dest" "${dest}.aria2" 2>/dev/null || true
+        FAILED+=("$i")
+    done
+    if [ "${#FAILED[@]}" -gt 0 ]; then
+        log.warn "$(printf "$(apm_t "%s 个包并行下载失败，改用 curl 重试" "%s package(s) failed to download; retrying with curl")" "${#FAILED[@]}")"
+        for i in "${FAILED[@]}"; do
+            if ! ( APM_DOWNLOAD_ENGINE=curl apm_fetch_deb "${JOB_PKG[$i]}" "${JOB_VER[$i]}" >/dev/null ); then
+                return 1
+            fi
+        done
+    fi
+    return 0
+}
+
+# 先把整批要安装的 deb 全部下载完（并校验 SHA256），再交给安装阶段。
+# 这样下载失败/中断时不会出现“装了一半、剩下的没下下来”的半成品状态，
+# 也不用一边安装一边等下载。
+_apm_prefetch_targets() { # 包名...
+    local p rc
+    local -a todo=()
+    for p in "$@"; do
+        _apm_target_needs_fetch "$p" || continue
+        todo+=("$p")
+    done
+    [ ${#todo[@]} -gt 0 ] || return 0
+
+    local maxjobs="${APM_MAXNUM:-5}"
+    case "$maxjobs" in '' | *[!0-9]*) maxjobs=5 ;; esac
+
+    # 多个包且 aria2 可用时，走“一个 aria2 进程并发下载整批”的路子
+    if [ "${#todo[@]}" -ge 2 ] && [ "$maxjobs" -gt 1 ] &&
+        [ "$APM_DOWNLOAD_ENGINE" != "curl" ] && command -v aria2c >/dev/null 2>&1; then
+        _apm_parallel_fetch "${todo[@]}"
+        rc=$?
+        [ "$rc" -eq 2 ] || return "$rc"
+        log.debug "并行下载初始化失败，回退到逐个下载"
+    fi
+
+    for p in "${todo[@]}"; do
+        APM_DL_TASK_INDEX=$(( ${APM_DL_TASK_INDEX:-0} + 1 ))
+        _apm_fetch_deb_tracked "$p" "${_APM_PIN_VERSION[$p]:-}"
+        rc=$?
+        if [ "$rc" -eq 130 ]; then
+            return 130
+        fi
+        [ "$rc" -eq 0 ] || return 1
+    done
+    return 0
 }
 
 # 安装前确认（--yes 跳过；非交互无 -y 时读 EOF 即取消）
@@ -490,6 +979,63 @@ apm_cmd_install() {
     apm_repo_ensure
 
     local p any_failed=0
+    local -a names=() repo_specs=()
+    _APM_PIN_VERSION=()
+    local p_name p_ver avail
+    # 本地 deb 路径不是包名，先挑出来（稍后单独安装）
+    for p in "${packages[@]}"; do
+        if [ -f "$p" ] && [ "${p##*.}" = "deb" ]; then
+            continue
+        fi
+        repo_specs+=("$p")
+    done
+
+    # pkg=version 写法先拆开，通配符只作用在包名部分
+    local -a spec_names=() spec_vers=()
+    for p in "${repo_specs[@]}"; do
+        p_name="$p"
+        p_ver=""
+        case "$p" in
+            *=*)
+                p_name="${p%%=*}"
+                p_ver="${p#*=}"
+                if [ -z "$p_name" ] || [ -z "$p_ver" ]; then
+                    log.error "$(apm_t "无效的版本写法: $p（应为 包名=版本）" "Invalid version specification: $p (expected name=version)")"
+                    return 1
+                fi
+                ;;
+        esac
+        spec_names+=("$p_name")
+        spec_vers+=("$p_ver")
+    done
+
+    if [ ${#spec_names[@]} -gt 0 ]; then
+        local expanded_out i
+        expanded_out="$(apm_expand_pkg_patterns both "${spec_names[@]}")" || return 1
+        while IFS= read -r p_name; do
+            [ -n "$p_name" ] || continue
+            # 找到该包对应的参数，以便沿用 pkg=version 的版本要求
+            p_ver=""
+            for i in "${!spec_names[@]}"; do
+                # shellcheck disable=SC2053 # 右侧必须保留为 glob 模式
+                [[ "$p_name" == ${spec_names[$i]} ]] || continue
+                p_ver="${spec_vers[$i]}"
+                [ -n "$p_ver" ] && break
+            done
+            if [ -n "$p_ver" ]; then
+                if ! apm_repo_has_pkg_version "$p_name" "$p_ver"; then
+                    log.error "$(apm_t "仓库里没有 $p_name 的版本 $p_ver" "Version $p_ver of $p_name is not available in the repository")"
+                    avail="$(apm_repo_versions "$p_name" | tr '\n' ' ')"
+                    [ -n "$avail" ] &&
+                        log.error "$(apm_t "可用版本: $avail" "Available versions: $avail")"
+                    return 1
+                fi
+                _APM_PIN_VERSION[$p_name]="$p_ver"
+            fi
+            names+=("$p_name")
+        done <<< "$expanded_out"
+    fi
+
     # 本地 deb：先安装/升级（其依赖随后解析）
     local -a local_debs=()
     for p in "${packages[@]}"; do
@@ -524,14 +1070,6 @@ apm_cmd_install() {
         done
     fi
 
-    local -a names=()
-    for p in "${packages[@]}"; do
-        if [ -f "$p" ] && [ "${p##*.}" = "deb" ]; then
-            continue
-        fi
-        names+=("$p")
-    done
-
     if [ ${#names[@]} -gt 0 ]; then
         for p in "${names[@]}"; do
             if ! apm_db_installed "$p" && ! apm_repo_has_pkg "$p"; then
@@ -541,45 +1079,61 @@ apm_cmd_install() {
         done
         apm_resolve_targets "${names[@]}" || return 1
 
-        # 先展示将要安装/升级/重装的包，再询问确认
-        local -a plan_new=() plan_up=() plan_re=()
-        local p_inst p_repo p_cmp
+        # 先展示将要安装/升级/降级/重装的包，再询问确认
+        local -a plan_new=() plan_up=() plan_down=() plan_re=()
+        local p_inst p_repo p_cmp p_pinned
         for p in "${_APM_RESOLVE_ORDER[@]}"; do
             if apm_db_installed "$p"; then
                 p_inst="$(apm_db_version "$p")"
-                p_repo="$(apm_repo_version "$p")"
+                p_repo="$(_apm_target_version "$p")"
                 [ -n "$p_repo" ] || continue
                 if [ "${APM_REINSTALL:-0}" = "1" ]; then
                     plan_re+=("$p")
                     continue
                 fi
                 p_cmp="$(apm_vercmp "$p_inst" "$p_repo")"
-                if [ "$p_cmp" = "0" ] || [ "$p_cmp" = "1" ]; then
+                if [ "$p_cmp" = "0" ]; then
                     continue
                 fi
+                p_pinned="${_APM_PIN_VERSION[$p]:-}"
+                if [ -n "$p_pinned" ]; then
+                    if [ "$p_cmp" = "1" ]; then
+                        plan_down+=("$p")
+                    else
+                        plan_up+=("$p")
+                    fi
+                    continue
+                fi
+                [ "$p_cmp" = "1" ] && continue
                 plan_up+=("$p")
             else
                 plan_new+=("$p")
             fi
         done
-        local plan_total=$(( ${#plan_new[@]} + ${#plan_up[@]} + ${#plan_re[@]} ))
+        local plan_total=$(( ${#plan_new[@]} + ${#plan_up[@]} + ${#plan_down[@]} + ${#plan_re[@]} ))
         if [ "$plan_total" -gt 0 ]; then
             if [ ${#plan_new[@]} -gt 0 ]; then
                 printf '%s\n' "$(apm_t "将会安装以下新软件包：" "The following NEW packages will be installed:")" >&2
                 for p in "${plan_new[@]}"; do
-                    printf '  %s (%s)\n' "$p" "$(apm_repo_version "$p")" >&2
+                    printf '  %s (%s)\n' "$p" "$(_apm_target_version "$p")" >&2
                 done
             fi
             if [ ${#plan_up[@]} -gt 0 ]; then
                 printf '%s\n' "$(apm_t "将会升级以下软件包：" "The following packages will be upgraded:")" >&2
                 for p in "${plan_up[@]}"; do
-                    printf '  %s (%s -> %s)\n' "$p" "$(apm_db_version "$p")" "$(apm_repo_version "$p")" >&2
+                    printf '  %s (%s -> %s)\n' "$p" "$(apm_db_version "$p")" "$(_apm_target_version "$p")" >&2
+                done
+            fi
+            if [ ${#plan_down[@]} -gt 0 ]; then
+                printf '%s\n' "$(apm_t "将会降级以下软件包：" "The following packages will be DOWNGRADED:")" >&2
+                for p in "${plan_down[@]}"; do
+                    printf '  %s (%s -> %s)\n' "$p" "$(apm_db_version "$p")" "$(_apm_target_version "$p")" >&2
                 done
             fi
             if [ ${#plan_re[@]} -gt 0 ]; then
                 printf '%s\n' "$(apm_t "将会重新安装以下软件包：" "The following packages will be reinstalled:")" >&2
                 for p in "${plan_re[@]}"; do
-                    printf '  %s (%s)\n' "$p" "$(apm_repo_version "$p")" >&2
+                    printf '  %s (%s)\n' "$p" "$(_apm_target_version "$p")" >&2
                 done
             fi
             printf "$(apm_t "共 %s 个软件包。\n" "%s package(s) will be installed.\n")" "$plan_total" >&2
@@ -587,12 +1141,43 @@ apm_cmd_install() {
         fi
 
         APM_FORCE_OUTSIDE="$force_outside"
-        APM_DL_TASK_TOTAL="$plan_total"
-        [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
+        # 进度条的任务总数只算真正要下载的包（已缓存、已是最新的不计）
+        local dl_count=0
         for p in "${_APM_RESOLVE_ORDER[@]}"; do
-            local p_auto=1
+            _apm_target_needs_fetch "$p" || continue
+            dl_count=$((dl_count + 1))
+        done
+        APM_DL_TASK_TOTAL="$dl_count"
+        [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
+        # 先算好整批要下载多少字节，进度条才能显示整体进度
+        apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
+        APM_DL_INDEX_PRESET=1
+        APM_DL_TASK_INDEX=0
+
+        # 先把整批包全部下载完，再开始安装
+        local prefetch_rc=0
+        _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+        if [ "$prefetch_rc" -eq 130 ]; then
+            log.warn "$(apm_t "安装已被中断" "Installation interrupted")"
+            return 130
+        fi
+        if [ "$prefetch_rc" -ne 0 ]; then
+            log.error "$(apm_t "下载失败，未安装任何软件包" "Download failed; no packages were installed")"
+            return 1
+        fi
+
+        APM_DL_TASK_INDEX=0
+        for p in "${_APM_RESOLVE_ORDER[@]}"; do
+            local p_auto=1 p_rc=0
+            APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
             [ "${_APM_RESOLVE_EXPLICIT[$p]:-0}" = "1" ] && p_auto="$auto"
-            apm_install_one_target "$p" "$p_auto" || any_failed=1
+            apm_install_one_target "$p" "$p_auto"
+            p_rc=$?
+            if [ "$p_rc" -eq 130 ]; then
+                log.warn "$(apm_t "安装已被中断" "Installation interrupted")"
+                return 130
+            fi
+            [ "$p_rc" -ne 0 ] && any_failed=1
         done
     fi
 
@@ -787,7 +1372,14 @@ apm_cmd_remove() {
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定要卸载的软件包" "Please specify package(s) to remove")"
     apm_require_root
 
-    local p
+    # 包名支持通配符（只在已安装的包里匹配）
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
+    packages=()
+    while IFS= read -r p; do
+        [ -n "$p" ] && packages+=("$p")
+    done <<< "$expanded_out"
+
     for p in "${packages[@]}"; do
         apm_db_installed "$p" || {
             log.error "$(apm_t "$(apm_t "未安装: $p" "Not installed: $p")" "Not installed: $p")"
@@ -873,7 +1465,14 @@ apm_cmd_autoremove() {
         shift
     done
     apm_require_root
-    local any_failed=0 p
+    local any_failed=0 p expanded_out
+    if [ ${#packages[@]} -gt 0 ]; then
+        expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
+        packages=()
+        while IFS= read -r p; do
+            [ -n "$p" ] && packages+=("$p")
+        done <<< "$expanded_out"
+    fi
     for p in "${packages[@]}"; do
         apm_remove_pkg "$p" "$force" || any_failed=1
     done
@@ -914,9 +1513,13 @@ apm_cmd_upgrade() {
     apm_repo_ensure
 
     local -a targets=()
-    local p
+    local p expanded_out
     if [ ${#only[@]} -gt 0 ]; then
-        targets=("${only[@]}")
+        # 指定包名（可含通配符）时只在已安装的包里匹配
+        expanded_out="$(apm_expand_pkg_patterns installed "${only[@]}")" || return 1
+        while IFS= read -r p; do
+            [ -n "$p" ] && targets+=("$p")
+        done <<< "$expanded_out"
     else
         while IFS= read -r p; do
             [ -n "$p" ] || continue
@@ -941,8 +1544,39 @@ apm_cmd_upgrade() {
 
     apm_resolve_targets "${targets[@]}" || return 1
     local any_failed=0
+    # 进度条的任务总数只算真正要下载的包
+    local dl_count=0
     for p in "${_APM_RESOLVE_ORDER[@]}"; do
-        apm_install_one_target "$p" 1 || any_failed=1
+        _apm_target_needs_fetch "$p" || continue
+        dl_count=$((dl_count + 1))
+    done
+    APM_DL_TASK_TOTAL="$dl_count"
+    [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
+    apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
+    APM_DL_INDEX_PRESET=1
+    APM_DL_TASK_INDEX=0
+    # 同安装：先把整批要升级的包下载完，再按依赖顺序升级
+    local prefetch_rc=0
+    _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+    if [ "$prefetch_rc" -eq 130 ]; then
+        log.warn "$(apm_t "升级已被中断" "Upgrade interrupted")"
+        return 130
+    fi
+    if [ "$prefetch_rc" -ne 0 ]; then
+        log.error "$(apm_t "下载失败，未升级任何软件包" "Download failed; no packages were upgraded")"
+        return 1
+    fi
+    APM_DL_TASK_INDEX=0
+    for p in "${_APM_RESOLVE_ORDER[@]}"; do
+        local up_rc=0
+        APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
+        apm_install_one_target "$p" 1
+        up_rc=$?
+        if [ "$up_rc" -eq 130 ]; then
+            log.warn "$(apm_t "升级已被中断" "Upgrade interrupted")"
+            return 130
+        fi
+        [ "$up_rc" -ne 0 ] && any_failed=1
     done
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
@@ -954,29 +1588,33 @@ apm_cmd_upgrade() {
 # ---------------------------------------------------------------------------
 apm_cmd_hold() {
     apm_require_root
-    local p any_failed=0
-    for p in "$@"; do
+    local p any_failed=0 expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         apm_db_installed "$p" || {
             log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$p")"
             any_failed=1
             continue
         }
         apm_db_set_flag "$p" Held 1 && log.info "$(apm_t "已锁定 $p" "Held $p")"
-    done
+    done <<< "$expanded_out"
     return "$any_failed"
 }
 
 apm_cmd_unhold() {
     apm_require_root
-    local p any_failed=0
-    for p in "$@"; do
+    local p any_failed=0 expanded_out
+    expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         apm_db_installed "$p" || {
             log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$p")"
             any_failed=1
             continue
         }
         apm_db_set_flag "$p" Held 0 && log.info "$(apm_t "已解锁 $p" "Unheld $p")"
-    done
+    done <<< "$expanded_out"
     return "$any_failed"
 }
 
@@ -1114,8 +1752,10 @@ apm_cmd_search() {
 
 apm_cmd_show() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p
-    for p in "$@"; do
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         local stanza
         stanza="$(apm_repo_stanza "$p")"
         if [ -n "$stanza" ]; then
@@ -1132,13 +1772,15 @@ apm_cmd_show() {
         else
             printf 'Installed: no\n\n'
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_policy() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p
-    for p in "$@"; do
+    local p expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         local inst cand
         inst="$(apm_db_version "$p" 2>/dev/null || true)"
         cand="$(apm_repo_version "$p")"
@@ -1148,26 +1790,30 @@ apm_cmd_policy() {
         if [ -z "$inst" ] && [ -z "$cand" ]; then
             printf '  未找到\n'
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_depends() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p d
-    for p in "$@"; do
+    local p d expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         d="$(apm_repo_depends "$p")"
         if [ -n "$d" ]; then
             printf '%s: %s\n' "$p" "$d"
         else
             printf '%s: 无依赖\n' "$p"
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_rdepends() {
     [ $# -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
-    local p r
-    for p in "$@"; do
+    local p r expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
         r="$(apm_repo_rdepends "$p")"
         if [ -n "$r" ]; then
             printf '%s:\n' "$p"
@@ -1175,7 +1821,7 @@ apm_cmd_rdepends() {
         else
             printf '%s: 没有软件包依赖它\n' "$p"
         fi
-    done
+    done <<< "$expanded_out"
 }
 
 apm_cmd_download() {
@@ -1195,11 +1841,22 @@ apm_cmd_download() {
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定软件包" "Please specify package(s)")"
     apm_repo_ensure || return 1
 
+    # 包名支持通配符（只匹配仓库里的包）
+    local expanded_out p dl_rc
+    expanded_out="$(apm_expand_pkg_patterns repo "${packages[@]}")" || return 1
+    packages=()
+    while IFS= read -r p; do
+        [ -n "$p" ] && packages+=("$p")
+    done <<< "$expanded_out"
+
     APM_DL_TASK_TOTAL="${#packages[@]}"
     [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
-    local p
+    apm_dl_plan_init "${packages[@]}"
+    APM_DL_INDEX_PRESET=1
+    APM_DL_TASK_INDEX=0
     for p in "${packages[@]}"; do
         local fn dest url
+        APM_DL_TASK_INDEX=$((APM_DL_TASK_INDEX + 1))
         fn="$(apm_repo_filename "$p")"
         [ -n "$fn" ] || {
             log.error "$(apm_t "仓库里没有 $p" "Package not found in repository: $p")"
@@ -1218,7 +1875,10 @@ apm_cmd_download() {
         if ! _apm_dl_progress_enabled; then
             log.info "$(apm_t "下载 $p -> $dest" "Downloading $p -> $dest")"
         fi
-        apm_download_one "$url" "$dest" "$p" "$(apm_repo_size "$p")" || return 1
+        apm_download_one "$url" "$dest" "$p" "$(apm_repo_size "$p")"
+        dl_rc=$?
+        [ "$dl_rc" -eq 0 ] || return "$dl_rc"
+        apm_dl_plan_account "$dest"
     done
 }
 

@@ -41,8 +41,8 @@
 +    return 1
 +}
  
- # 当前登录/所有用户的家目录（卸载时清理 ~/.apm/<包名>）
- apm_home_dirs() {
+ # 用户显式指定的版本（apm install <pkg>=<version>）：包名 -> 版本
+ declare -A _APM_PIN_VERSION=()
 @@ -287,6 +298,7 @@
          [ -n "$f" ] || continue
          grep -Fxq -- "$f" "$new_list" 2>/dev/null && continue
@@ -73,7 +73,7 @@
 +
 +    # Even --force-outside-paths must not replace the declarative program link
 +    # or overwrite the package manager's private state. Check directories too:
-+    # cp -a can otherwise change metadata through an existing directory link.
++    # path validation alone can be bypassed with --force-outside-paths.
 +    local reserved
 +    for reserved in apm apm-conf apm-compat; do
 +        if [ -e "$staging/var/lib/apm/$reserved" ] || [ -L "$staging/var/lib/apm/$reserved" ]; then

@@ -26,6 +26,7 @@
     pkgs.runCommand "amber-pm-regression"
       {
         nativeBuildInputs = with pkgs; [
+          aria2
           bash
           bash-completion
           bzip2

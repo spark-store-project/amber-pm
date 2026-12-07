@@ -36,7 +36,7 @@ args@{
   xz,
   zenity,
   zstd,
-  version ? "2.0.3",
+  version ? "2.0.9",
   sourceRoot ? ../.,
   ...
 }:
