@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.0.8
+APM - Amber Package Manager 2.0.9
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -98,11 +98,27 @@ Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, downloa
 
   The local file is never overwritten by `apm update` and takes precedence
   over the downloaded configuration.
+  Options actually honored from apt-fast.conf:
+  - `_SPLITCON` / `_MINSPLITSZ` / `_PIECEALGO` / `_MAXCONPERSRV`: mapped to
+    aria2c `-s` / `--min-split-size` / `--stream-piece-selector` / `-x`;
+  - `_MAX_RETRY`: aria2c `--max-tries` and curl `--retry`;
+  - `--timeout` / `--connect-timeout` inside `_DOWNLOADER`: download timeouts
+    and the retry/stall decision;
+  - `_MAXNUM`: number of packages downloaded concurrently (default 5; set 1
+    to download one at a time);
+  - `MIRRORS=(...)`: parallel downloads of the same file from several mirrors.
+  Everything else (`DOWNLOADBEFORE`, `DLLIST`, `DLDIR`, `APTCACHE`, colors, ...)
+  is ignored. Invalid numbers are ignored with a warning. These settings
+  apply to `apm install` / `upgrade` / `download` too, not only `apm update`.
 - `--force-outside-paths` allows a package to write outside its own directory.
   This is refused by default and is high risk.
 - `apm install` and `apm remove` show the packages (including dependencies and
   versions) that will be installed or removed, then ask for `y/n` confirmation.
   `-y` skips the prompt for scripts and GUI callers.
+- After confirmation, the whole batch of debs is downloaded and verified first,
+  then installed in dependency order; a failed download aborts before anything
+  is installed (no half-installed state). Each package is reported as
+  "verifying contents (path check)", "unpacking", and "installing".
 - Package arguments of `install`, `remove`, `upgrade`, `hold`/`unhold`, `show`,
   `policy`, `depends`/`rdepends`, and `download` accept `*`, `?`, and `[]`
   globs. Patterns are expanded against the repository index and installed

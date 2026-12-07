@@ -569,7 +569,10 @@ apm_install_dep_string() { # 依赖字符串 auto
     _APM_RESOLVE_FAILED=0
     _apm_resolve_dep_list "$1" || true
     [ "$_APM_RESOLVE_FAILED" = "1" ] && return 1
-    local t
+    local t prefetch_rc=0
+    # 先下载依赖包，再按依赖顺序安装
+    _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+    [ "$prefetch_rc" -eq 0 ] || return "$prefetch_rc"
     for t in "${_APM_RESOLVE_ORDER[@]}"; do
         local t_auto=1
         [ "${_APM_RESOLVE_EXPLICIT[$t]:-0}" = "1" ] && t_auto="$2"
@@ -640,6 +643,292 @@ apm_install_one_target() { # 包名 auto
         deb="$_APM_DEB_PATH"
         apm_install_deb "$deb" "$pkg" "$auto" install "$APM_FORCE_OUTSIDE"
     fi
+}
+
+# 真正安装时这个目标是否需要下载 deb（判断规则与 apm_install_one_target 一致）
+_apm_target_needs_fetch() { # 包名
+    local pkg="$1" version pinned=0 inst cmp
+    version="${_APM_PIN_VERSION[$pkg]:-}"
+    if [ -n "$version" ]; then
+        pinned=1
+    else
+        version="$(apm_repo_version "$pkg")"
+    fi
+    [ -n "$version" ] || return 1
+    apm_db_installed "$pkg" || return 0
+    [ "${APM_REINSTALL:-0}" = "1" ] && return 0
+    inst="$(apm_db_version "$pkg")"
+    cmp="$(apm_vercmp "$inst" "$version")"
+    [ "$cmp" = "0" ] && return 1
+    # 固定版本（pkg=version）时允许降级重装；否则已装更高版本就跳过
+    [ "$pinned" = "1" ] && return 0
+    [ "$cmp" = "1" ] && [ "$inst" != "unknown" ] && return 1
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 整批下载（沿用 aptss 的架构）：
+#   一个 aria2 RPC 进程按 _MAXNUM 并发下载，任务用 system.multicall 批量提交、
+#   批量查询状态；APM 只负责汇总成一条整体进度。
+# 返回 0 成功；1 有包最终失败；2 无法使用 aria2（调用方回退逐个下载）。
+# ---------------------------------------------------------------------------
+_apm_parallel_fetch() { # 包名...
+    local -a pkgs=("$@")
+    local p ver fn dest sha sz url total=0
+    local -a JOB_PKG=() JOB_URL=() JOB_DEST=() JOB_SIZE=() JOB_SHA=() JOB_VER=()
+    for p in "${pkgs[@]}"; do
+        ver="${_APM_PIN_VERSION[$p]:-}"
+        fn="$(apm_repo_filename "$p" "$ver")"
+        [ -n "$fn" ] || return 1
+        dest="$APM_CACHE_DIR/$(basename "$fn")"
+        sha="$(apm_repo_sha256 "$p" "$ver")"
+        sz="$(apm_repo_size "$p" "$ver")"
+        case "$sz" in '' | *[!0-9]*) sz=0 ;; esac
+        # 缓存里已有且校验通过的直接跳过
+        if [ -s "$dest" ] && { [ -z "$sha" ] || [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ]; }; then
+            continue
+        fi
+        url="$(apm_repo_pkg_url "$p" "$ver")"
+        JOB_PKG+=("$p"); JOB_URL+=("$url"); JOB_DEST+=("$dest")
+        JOB_SIZE+=("$sz"); JOB_SHA+=("$sha"); JOB_VER+=("$ver")
+        total=$((total + sz))
+    done
+    local jobs="${#JOB_PKG[@]}"
+    [ "$jobs" -gt 0 ] || return 0
+
+    local maxjobs="${APM_MAXNUM:-5}"
+    case "$maxjobs" in '' | *[!0-9]*) maxjobs=5 ;; esac
+    [ "$maxjobs" -ge 1 ] || maxjobs=1
+    [ "$maxjobs" -le "$jobs" ] || maxjobs="$jobs"
+    log.debug "并行下载 $jobs 个包（最多 $maxjobs 个并发）"
+
+    local split="${APM_SPLITCON:-8}" maxconn="${APM_MAXCONPERSRV:-1}"
+    case "$split" in '' | *[!0-9]*) split=8 ;; esac
+    case "$maxconn" in '' | *[!0-9]*) maxconn=1 ;; esac
+    [ "$split" -ge 1 ] || split=8
+    [ "$maxconn" -ge 1 ] || maxconn=1
+
+    local log
+    log="$(mktemp "${TMPDIR:-/tmp}/apm-aria2.XXXXXX" 2>/dev/null || echo /dev/null)"
+    _APM_ARIA2_LOG="${log}.aria2"
+    _APM_ARIA2_LOG_OFFSET=0
+    _APM_MIRROR_REPORTED=" "
+    _APM_RPC_LOG="$log"
+    if ! _apm_aria2_start_rpc "$maxjobs"; then
+        [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+        return 2
+    fi
+    local port="$_APM_RPC_PORT" secret="$_APM_RPC_SECRET"
+
+    # 批量提交：一次 system.multicall 把所有 addUri 发过去
+    local body urls_json u d e ua_e opts first=1 i
+    local -a urls=()
+    body='{"jsonrpc":"2.0","id":"apm","method":"system.multicall","params":[['
+    for ((i = 0; i < jobs; i++)); do
+        urls=("${JOB_URL[$i]}")
+        while IFS= read -r u; do
+            [ -n "$u" ] && urls+=("$u")
+        done < <(apm_mirror_urls "${JOB_URL[$i]}" 2>/dev/null)
+        urls_json=""
+        for u in "${urls[@]}"; do
+            urls_json+="${urls_json:+,}\"$(_apm_json_escape "$u")\""
+        done
+        d="$(dirname -- "${JOB_DEST[$i]}")"
+        e="$(basename -- "${JOB_DEST[$i]}")"
+        ua_e="$(_apm_json_escape "aptss/4.x apm/${APM_VERSION:-2}")"
+        opts="{\"dir\":\"$(_apm_json_escape "$d")\",\"out\":\"$(_apm_json_escape "$e")\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"connect-timeout\":\"${APM_CONNECT_TIMEOUT:-30}\",\"timeout\":\"${APM_DL_TIMEOUT:-40}\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
+        [ "$first" = "1" ] || body+=","
+        first=0
+        body+="{\"methodName\":\"aria2.addUri\",\"params\":[\"token:$secret\",[$urls_json],$opts]}"
+    done
+    body+=']]}'
+
+    local resp entry
+    resp="$(_apm_aria2_rpc_raw "$port" "$body")"
+    if [ -z "$resp" ]; then
+        _apm_aria2_stop_rpc
+        [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+        return 2
+    fi
+
+    local -a GIDS=() GID_MISSING=()
+    while IFS= read -r entry; do
+        if [[ "$entry" =~ \"([0-9a-f]{16})\" ]]; then
+            GIDS+=("${BASH_REMATCH[1]}")
+            GID_MISSING+=(0)
+        else
+            GIDS+=("")
+            GID_MISSING+=(1)
+        fi
+    done < <(printf '%s' "$resp" | grep -oE '\["[0-9a-f]{16}"\]|\{"code":[0-9]+[^}]*\}')
+    while [ "${#GIDS[@]}" -lt "$jobs" ]; do
+        GIDS+=("")
+        GID_MISSING+=(1)
+    done
+
+    # 预先拼好批量状态查询（每轮只发一次请求）
+    local status_body='{"jsonrpc":"2.0","id":"apm","method":"system.multicall","params":[['
+    first=1
+    for i in "${!GIDS[@]}"; do
+        [ -n "${GIDS[$i]}" ] || continue
+        [ "$first" = "1" ] || status_body+=","
+        first=0
+        status_body+="{\"methodName\":\"aria2.tellStatus\",\"params\":[\"token:$secret\",\"${GIDS[$i]}\",[\"completedLength\",\"downloadSpeed\",\"status\",\"errorMessage\"]]}"
+    done
+    status_body+=']]}'
+
+    local label
+    label="$(apm_t "总进度" "total")"
+    APM_DL_PLAN_TOTAL=0
+    APM_DL_PLAN_DONE=0
+    APM_DL_TASK_INDEX=1
+    APM_DL_TASK_TOTAL=1
+    _apm_dl_progress_begin "$label" "$total" "" "" 1
+
+    local comp=0 speed=0 done_n=0 fail_n=0 miss=0 line agg_line parsed suffix
+    local last_comp=-1 stall_since=0 now_s stall_timeout
+    stall_timeout=$(( ${APM_DL_TIMEOUT:-40} * (${APM_MAXRETRY:-2} + 1) + 10 ))
+    while :; do
+        resp="$(_apm_aria2_rpc_raw "$port" "$status_body")"
+        [ -n "$resp" ] || break
+
+        parsed="$(
+            printf '%s' "$resp" | awk '
+                function field(s, k,   p, rest, q) {
+                    p = index(s, "\"" k "\":\"")
+                    if (p == 0) return ""
+                    rest = substr(s, p + length(k) + 4)
+                    q = index(rest, "\"")
+                    if (q == 0) return rest
+                    return substr(rest, 1, q - 1)
+                }
+                { txt = txt $0 }
+                END {
+                    n = split(txt, ent, /\],[ \t]*\[/)
+                    for (i = 1; i <= n; i++) {
+                        e = ent[i]
+                        st = field(e, "status")
+                        if (st == "") continue
+                        cl = field(e, "completedLength") + 0
+                        sp = field(e, "downloadSpeed") + 0
+                        comp += cl
+                        spd += sp
+                        if (st == "complete") done++
+                        else if (st == "error" || st == "removed") {
+                            fail++
+                            msg = field(e, "errorMessage")
+                            printf "FAIL %s\n", (msg == "" ? st : msg)
+                        }
+                    }
+                    printf "AGG %d %d %d %d\n", comp, spd, done, fail
+                }
+            '
+        )"
+        agg_line=""
+        while IFS= read -r line; do
+            case "$line" in
+                AGG\ *) agg_line="${line#AGG }" ;;
+                FAIL\ *) log.debug "并行下载失败: ${line#FAIL }" ;;
+            esac
+        done <<< "$parsed"
+        [ -n "$agg_line" ] || break
+        read -r comp speed done_n fail_n <<< "$agg_line"
+
+        # 提交阶段就失败的也算失败
+        miss=0
+        for entry in "${GID_MISSING[@]}"; do
+            [ "$entry" = "1" ] && miss=$((miss + 1))
+        done
+        fail_n=$((fail_n + miss))
+
+        if _apm_dl_progress_enabled; then
+            suffix="$(printf "$(apm_t "完成 %s/%s" "done %s/%s")" "$((done_n + fail_n))" "$jobs")"
+            [ "$fail_n" -gt 0 ] && suffix="${suffix} $(printf "$(apm_t "失败 %s" "failed %s")" "$fail_n")"
+            _apm_dl_render "$label" "$comp" "$total" "" "" 0 "$speed" "$suffix"
+        fi
+
+        [ $((done_n + fail_n)) -ge "$jobs" ] && break
+
+        now_s="$(date +%s)"
+        if [ "$comp" -gt "$last_comp" ]; then
+            last_comp="$comp"
+            stall_since="$now_s"
+        elif [ "$stall_since" -eq 0 ]; then
+            stall_since="$now_s"
+        elif [ $((now_s - stall_since)) -ge "$stall_timeout" ]; then
+            log.warn "$(printf "$(apm_t "已 %s 秒没有任何下载数据，判定源不可用，放弃本批下载" "No data for %ss; giving up on this batch")" "$((now_s - stall_since))")"
+            break
+        fi
+        _apm_scan_aria2_log "$_APM_ARIA2_LOG"
+        sleep 0.2
+    done
+
+    _apm_aria2_stop_rpc
+    if _apm_dl_progress_enabled; then
+        suffix="$(printf "$(apm_t "完成 %s/%s" "done %s/%s")" "$jobs" "$jobs")"
+        _apm_dl_render "$label" "$total" "$total" "" "" 0 0 "$suffix"
+    fi
+    _apm_cursor_show
+    APM_DL_PLAN_TOTAL=0
+    APM_DL_PLAN_DONE=0
+    [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
+
+    # 校验结果：缺失/不完整的包改用 curl 兜底重下
+    local -a FAILED=()
+    for ((i = 0; i < jobs; i++)); do
+        dest="${JOB_DEST[$i]}"
+        sha="${JOB_SHA[$i]}"
+        if [ -s "$dest" ] && { [ -z "$sha" ] || [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ]; }; then
+            continue
+        fi
+        rm -f -- "$dest" "${dest}.aria2" 2>/dev/null || true
+        FAILED+=("$i")
+    done
+    if [ "${#FAILED[@]}" -gt 0 ]; then
+        log.warn "$(printf "$(apm_t "%s 个包并行下载失败，改用 curl 重试" "%s package(s) failed to download; retrying with curl")" "${#FAILED[@]}")"
+        for i in "${FAILED[@]}"; do
+            if ! ( APM_DOWNLOAD_ENGINE=curl apm_fetch_deb "${JOB_PKG[$i]}" "${JOB_VER[$i]}" >/dev/null ); then
+                return 1
+            fi
+        done
+    fi
+    return 0
+}
+
+# 先把整批要安装的 deb 全部下载完（并校验 SHA256），再交给安装阶段。
+# 这样下载失败/中断时不会出现“装了一半、剩下的没下下来”的半成品状态，
+# 也不用一边安装一边等下载。
+_apm_prefetch_targets() { # 包名...
+    local p rc
+    local -a todo=()
+    for p in "$@"; do
+        _apm_target_needs_fetch "$p" || continue
+        todo+=("$p")
+    done
+    [ ${#todo[@]} -gt 0 ] || return 0
+
+    local maxjobs="${APM_MAXNUM:-5}"
+    case "$maxjobs" in '' | *[!0-9]*) maxjobs=5 ;; esac
+
+    # 多个包且 aria2 可用时，走“一个 aria2 进程并发下载整批”的路子
+    if [ "${#todo[@]}" -ge 2 ] && [ "$maxjobs" -gt 1 ] &&
+        [ "$APM_DOWNLOAD_ENGINE" != "curl" ] && command -v aria2c >/dev/null 2>&1; then
+        _apm_parallel_fetch "${todo[@]}"
+        rc=$?
+        [ "$rc" -eq 2 ] || return "$rc"
+        log.debug "并行下载初始化失败，回退到逐个下载"
+    fi
+
+    for p in "${todo[@]}"; do
+        APM_DL_TASK_INDEX=$(( ${APM_DL_TASK_INDEX:-0} + 1 ))
+        _apm_fetch_deb_tracked "$p" "${_APM_PIN_VERSION[$p]:-}"
+        rc=$?
+        if [ "$rc" -eq 130 ]; then
+            return 130
+        fi
+        [ "$rc" -eq 0 ] || return 1
+    done
+    return 0
 }
 
 # 安装前确认（--yes 跳过；非交互无 -y 时读 EOF 即取消）
@@ -852,11 +1141,31 @@ apm_cmd_install() {
         fi
 
         APM_FORCE_OUTSIDE="$force_outside"
-        APM_DL_TASK_TOTAL="$plan_total"
+        # 进度条的任务总数只算真正要下载的包（已缓存、已是最新的不计）
+        local dl_count=0
+        for p in "${_APM_RESOLVE_ORDER[@]}"; do
+            _apm_target_needs_fetch "$p" || continue
+            dl_count=$((dl_count + 1))
+        done
+        APM_DL_TASK_TOTAL="$dl_count"
         [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
         # 先算好整批要下载多少字节，进度条才能显示整体进度
         apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
         APM_DL_INDEX_PRESET=1
+        APM_DL_TASK_INDEX=0
+
+        # 先把整批包全部下载完，再开始安装
+        local prefetch_rc=0
+        _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+        if [ "$prefetch_rc" -eq 130 ]; then
+            log.warn "$(apm_t "安装已被中断" "Installation interrupted")"
+            return 130
+        fi
+        if [ "$prefetch_rc" -ne 0 ]; then
+            log.error "$(apm_t "下载失败，未安装任何软件包" "Download failed; no packages were installed")"
+            return 1
+        fi
+
         APM_DL_TASK_INDEX=0
         for p in "${_APM_RESOLVE_ORDER[@]}"; do
             local p_auto=1 p_rc=0
@@ -1235,10 +1544,28 @@ apm_cmd_upgrade() {
 
     apm_resolve_targets "${targets[@]}" || return 1
     local any_failed=0
-    APM_DL_TASK_TOTAL="${#_APM_RESOLVE_ORDER[@]}"
+    # 进度条的任务总数只算真正要下载的包
+    local dl_count=0
+    for p in "${_APM_RESOLVE_ORDER[@]}"; do
+        _apm_target_needs_fetch "$p" || continue
+        dl_count=$((dl_count + 1))
+    done
+    APM_DL_TASK_TOTAL="$dl_count"
     [ "$APM_DL_TASK_TOTAL" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
     apm_dl_plan_init "${_APM_RESOLVE_ORDER[@]}"
     APM_DL_INDEX_PRESET=1
+    APM_DL_TASK_INDEX=0
+    # 同安装：先把整批要升级的包下载完，再按依赖顺序升级
+    local prefetch_rc=0
+    _apm_prefetch_targets "${_APM_RESOLVE_ORDER[@]}" || prefetch_rc=$?
+    if [ "$prefetch_rc" -eq 130 ]; then
+        log.warn "$(apm_t "升级已被中断" "Upgrade interrupted")"
+        return 130
+    fi
+    if [ "$prefetch_rc" -ne 0 ]; then
+        log.error "$(apm_t "下载失败，未升级任何软件包" "Download failed; no packages were upgraded")"
+        return 1
+    fi
     APM_DL_TASK_INDEX=0
     for p in "${_APM_RESOLVE_ORDER[@]}"; do
         local up_rc=0

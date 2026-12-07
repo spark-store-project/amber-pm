@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.0.8
+APM - Amber Package Manager 2.0.9
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -79,10 +79,23 @@ Usage:
   )
   ```
   本地文件不会被 `apm update` 覆盖；它优先于服务端下载的配置。
+  目前实际生效的 apt-fast.conf 选项：
+  - `_SPLITCON` / `_MINSPLITSZ` / `_PIECEALGO` / `_MAXCONPERSRV`：分别对应 aria2c 的
+    `-s` / `--min-split-size` / `--stream-piece-selector` / `-x`；
+  - `_MAX_RETRY`：aria2c 的 `--max-tries` 与 curl 的 `--retry`；
+  - `_DOWNLOADER` 里的 `--timeout` / `--connect-timeout`：下载超时与重试判定；
+  - `_MAXNUM`：同时下载的包数（默认 5；设为 1 则逐个下载）；
+  - `MIRRORS=(...)`：同一文件的多镜像并行下载。
+  其余选项（`DOWNLOADBEFORE`、`DLLIST`、`DLDIR`、`APTCACHE`、颜色等）不生效；
+  非法数字会被忽略并告警。
+  这些配置在 `apm install` / `upgrade` / `download` 时也会应用，不只是 `apm update`。
 - 支持 `--force-outside-paths`：软件包默认只允许写入自己的目录；如果要写入其它位置，
   需要显式确认（高风险）。
 - `apm install` / `apm remove` 都会先显示将要安装/卸载的包（含依赖、版本），
   再询问 y/n；`-y` 跳过确认，适合脚本和 GUI 调用。
+- 确认后先把整批 deb 全部下载并校验完，再按依赖顺序逐个安装；任何一个包
+  下载失败都不会进入安装阶段（不会出现装了一半的中间状态）。安装每个包时
+  会依次提示“校验包内容（路径检查）”“解包”“安装”，大包解包期间不再无输出。
 - `install` / `remove` / `upgrade` / `hold` / `unhold` / `show` / `policy` /
   `depends` / `rdepends` / `download` 等命令的包名支持 `*`、`?`、`[]` 通配符，
   会按仓库索引和已安装数据库展开，例如 `sudo apm remove 'amber-*'`。

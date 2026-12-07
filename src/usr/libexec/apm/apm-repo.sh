@@ -77,15 +77,39 @@ _apm_conf_downloader_arg() { # 参数名 默认值
     printf '%s\n' "$v"
 }
 
+# 读取一个非负整数配置项；非法值告警并返回 1，调用方保留默认值
+_apm_conf_int() { # key
+    local v
+    v="$(_apm_conf_value_effective "$1")" || return 1
+    [ -n "$v" ] || return 1
+    case "$v" in
+        *[!0-9]*)
+            log.warn "$(printf "$(apm_t "apt-fast.conf 里的 %s 不是数字（%s），已忽略" "apt-fast.conf: %s is not a number (%s); ignored")" "$1" "$v")"
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$v"
+}
+
 # 把有效配置应用到 APM_* 变量
 _apm_aptss_conf_parse() {
     local v
-    v="$(_apm_conf_value_effective _SPLITCON)" && [ -n "$v" ] && APM_SPLITCON="$v"
-    v="$(_apm_conf_value_effective _MINSPLITSZ)" && [ -n "$v" ] && APM_MINSPLITSZ="$v"
-    v="$(_apm_conf_value_effective _PIECEALGO)" && [ -n "$v" ] && APM_PIECEALGO="$v"
-    v="$(_apm_conf_value_effective _MAX_RETRY)" && [ -n "$v" ] && APM_MAXRETRY="$v"
-    v="$(_apm_conf_value_effective _MAXNUM)" && [ -n "$v" ] && APM_MAXNUM="$v"
-    v="$(_apm_conf_value_effective _MAXCONPERSRV)" && [ -n "$v" ] && APM_MAXCONPERSRV="$v"
+    v="$(_apm_conf_int _SPLITCON)" && APM_SPLITCON="$v"
+    v="$(_apm_conf_int _MAX_RETRY)" && APM_MAXRETRY="$v"
+    v="$(_apm_conf_int _MAXNUM)" && APM_MAXNUM="$v"
+    v="$(_apm_conf_int _MAXCONPERSRV)" && APM_MAXCONPERSRV="$v"
+    v="$(_apm_conf_value_effective _MINSPLITSZ)"
+    case "$v" in
+        '') ;;
+        *[!0-9KMGkmg]*) log.warn "$(printf "$(apm_t "apt-fast.conf 里的 _MINSPLITSZ 无效（%s），已忽略" "apt-fast.conf: invalid _MINSPLITSZ (%s); ignored")" "$v")" ;;
+        *) APM_MINSPLITSZ="$v" ;;
+    esac
+    v="$(_apm_conf_value_effective _PIECEALGO)"
+    case "$v" in
+        '') ;;
+        default | inorder | geom | random) APM_PIECEALGO="$v" ;;
+        *) log.warn "$(printf "$(apm_t "apt-fast.conf 里的 _PIECEALGO 无效（%s），已忽略" "apt-fast.conf: invalid _PIECEALGO (%s); ignored")" "$v")" ;;
+    esac
     # 无数据超时/连接超时也沿用配置里 _DOWNLOADER 的值，避免源挂住时无限等待
     APM_DL_TIMEOUT="$(_apm_conf_downloader_arg '--timeout' "${APM_DL_TIMEOUT:-40}")"
     APM_CONNECT_TIMEOUT="$(_apm_conf_downloader_arg '--connect-timeout' "${APM_CONNECT_TIMEOUT:-30}")"
@@ -93,15 +117,16 @@ _apm_aptss_conf_parse() {
     log.debug "下载参数: split=$APM_SPLITCON min-split=$APM_MINSPLITSZ piece=$APM_PIECEALGO retry=$APM_MAXRETRY maxnum=$APM_MAXNUM maxconn=$APM_MAXCONPERSRV timeout=${APM_DL_TIMEOUT}s connect-timeout=${APM_CONNECT_TIMEOUT}s"
 }
 
-apm_aptss_conf_load() { # [--refresh]
+apm_aptss_conf_load() { # [--refresh]  只做动作并返回状态，提示由调用方显示
     local refresh="${1:-}"
+    local rc=0
     if [ "$refresh" = "--refresh" ] || [ ! -s "$APM_APTFAST_CONF" ]; then
-        log.info "$(apm_tk repo.fetch_conf "获取星火服务配置 apt-fast.conf" "Fetching Spark service config apt-fast.conf")"
-        apm_http_get "$APM_SPARK_URL/apt-fast.conf" "$APM_APTFAST_CONF" ||
-            log.warn "$(apm_t "无法获取 apt-fast.conf，使用默认下载参数（或沿用旧配置）" "Failed to fetch apt-fast.conf; using defaults (or existing config)")"
+        apm_http_get "$APM_SPARK_URL/apt-fast.conf" "$APM_APTFAST_CONF" || rc=1
     fi
-    [ -s "$APM_APTFAST_CONF" ] || [ -s "$APM_APTFAST_LOCAL" ] || return 0
-    _apm_aptss_conf_parse
+    if [ -s "$APM_APTFAST_CONF" ] || [ -s "$APM_APTFAST_LOCAL" ]; then
+        _apm_aptss_conf_parse
+    fi
+    return "$rc"
 }
 
 # 从 apt-fast.conf 的 MIRRORS=( ... ) 为某个 URL 找出可用镜像。
@@ -209,11 +234,13 @@ _apm_verify_release() { # file repo_url
     fi
     local keyring
     if ! keyring="$(apm_repo_keyring)"; then
-        die "找不到 APM 仓库公钥（$APM_ROOT/etc/apt/trusted.gpg.d/apm.gpg），
-      如确认可信可设置 APM_INSECURE=1 跳过校验"
+        printf '%s\n' "$(apm_t "找不到 APM 仓库公钥（$APM_ROOT/etc/apt/trusted.gpg.d/apm.gpg），如确认可信可设置 APM_INSECURE=1 跳过校验" "Cannot find the APM repository keyring ($APM_ROOT/etc/apt/trusted.gpg.d/apm.gpg); set APM_INSECURE=1 to skip verification if you trust it")" >&2
+        return 1
     fi
-    command -v gpgv >/dev/null 2>&1 ||
-        die "$(apm_t "校验仓库签名需要 gpgv（gnupg 提供），如确认可信可设置 APM_INSECURE=1 跳过校验" "Verifying the repository signature requires gpgv (from gnupg); if you trust it, set APM_INSECURE=1 to skip verification")"
+    if ! command -v gpgv >/dev/null 2>&1; then
+        printf '%s\n' "$(apm_t "校验仓库签名需要 gpgv（gnupg 提供），如确认可信可设置 APM_INSECURE=1 跳过校验" "Verifying the repository signature requires gpgv (from gnupg); set APM_INSECURE=1 to skip verification if you trust it")" >&2
+        return 1
+    fi
 
     if [ "$(basename "$file")" = "InRelease" ]; then
         gpgv --keyring "$keyring" "$file" >/dev/null 2>&1
@@ -223,21 +250,53 @@ _apm_verify_release() { # file repo_url
     gpgv --keyring "$keyring" "${file}.gpg" "$file" >/dev/null 2>&1
 }
 
+# 校验文件 SHA256（放在 apm_step 里执行）
+_apm_check_sha256() { # 文件 期望值
+    [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]
+}
+
+# 解压索引到指定文件（放在 apm_step 里执行）
+_apm_decompress_index() { # 索引名 输入 输出
+    case "$1" in
+        *.gz) gzip -dc "$2" > "$3" ;;
+        *.xz) xz -dc "$2" > "$3" ;;
+        *) cp -f "$2" "$3" ;;
+    esac
+}
+
 apm_repo_update() {
     apm_state_init
     apm_require_root
 
     local refresh="${1:-}"
-    apm_aptss_conf_load "$refresh"
+    printf '\n%s\n\n' "$(apm_t "正在更新 APM 仓库索引..." "Updating APM repository index...")" >&2
+
+    # 服务端下载配置：只在真正需要获取时显示步骤，失败沿用旧配置/默认值
+    if [ "$refresh" = "--refresh" ] || [ ! -s "$APM_APTFAST_CONF" ]; then
+        apm_step "$(apm_tk repo.fetch_conf "获取星火服务配置 apt-fast.conf" "Fetching Spark service config apt-fast.conf")" \
+            apm_aptss_conf_load "$refresh" ||
+            log.warn "$(apm_t "无法获取 apt-fast.conf，使用默认下载参数（或沿用旧配置）" "Failed to fetch apt-fast.conf; using defaults (or existing config)")"
+    else
+        apm_aptss_conf_load "$refresh" || true
+    fi
+
     # apm update 时同步刷新服务源列表（仓库地址/镜像可能变化）；
     # 其它命令只在列表缺失时才下载。刷新失败则沿用旧列表。
+    local list_name="apm-${APM_ARCH}.list"
     if [ "$refresh" = "--refresh" ] && [ -z "${APM_REPO_URL:-}" ]; then
-        apm_aptss_list_lookup --refresh >/dev/null || true
+        apm_step "$(printf "$(apm_t "刷新服务源列表 %s" "Refreshing service list %s")" "$list_name")" \
+            apm_aptss_list_lookup --refresh >/dev/null ||
+            log.warn "$(apm_t "无法刷新服务源列表，沿用旧列表" "Failed to refresh the service list; using the existing one")"
+    elif [ ! -s "$APM_REPO_LIST_FILE" ]; then
+        apm_step "$(printf "$(apm_t "获取服务源列表 %s" "Fetching service list %s")" "$list_name")" \
+            apm_aptss_list_lookup >/dev/null ||
+            log.warn "$(apm_t "无法获取服务源列表，使用默认仓库地址" "Failed to fetch the service list; using the default repository URL")"
     fi
+
     local repo
     repo="$(apm_repo_url)"
     [ -n "$repo" ] || die "$(apm_t "无法确定 APM 仓库地址" "Unable to determine APM repository URL")"
-    log.info "$(apm_t "APM 仓库: $repo" "APM repository: $repo")"
+    apm_step "$(printf "$(apm_t "仓库地址 %s" "Repository %s")" "$repo")" true
 
     local tmp
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/apm-repo.XXXXXX")" || die "$(apm_t "无法创建临时目录" "Unable to create temporary directory")"
@@ -245,30 +304,42 @@ apm_repo_update() {
     trap "rm -rf -- '$tmp'" EXIT
 
     local release_file=""
-    if apm_http_get "$repo/InRelease" "$tmp/InRelease"; then
+    if apm_step "$(apm_t "获取 InRelease" "Fetching InRelease")" \
+        apm_http_get "$repo/InRelease" "$tmp/InRelease"; then
         release_file="$tmp/InRelease"
-        if ! _apm_verify_release "$release_file" "$repo"; then
+        if [ "$APM_INSECURE" = "1" ]; then
+            apm_step "$(apm_t "校验 InRelease 签名（已跳过：APM_INSECURE=1）" "Verifying InRelease signature (skipped: APM_INSECURE=1)")" true
+        elif ! apm_step "$(apm_t "校验 InRelease 签名" "Verifying InRelease signature")" \
+            _apm_verify_release "$release_file" "$repo"; then
             trap - EXIT
             rm -rf -- "$tmp"
             die "$(apm_t "仓库签名校验失败: $repo/InRelease" "Repository signature verification failed: $repo/InRelease")"
         fi
-        log.info "$(apm_tk repo.inrelease_verified "InRelease 签名校验通过" "InRelease signature verified")"
     else
         log.warn "$(apm_t "无法获取 InRelease，尝试 Release + Release.gpg" "Failed to fetch InRelease; trying Release + Release.gpg")"
-        apm_http_get "$repo/Release" "$tmp/Release" ||
-            die "$(apm_t "无法获取仓库元数据: $repo" "Failed to fetch repository metadata: $repo")"
-        if ! apm_http_get "$repo/Release.gpg" "$tmp/Release.gpg"; then
-            trap - EXIT
-            rm -rf -- "$tmp"
-            die "$(apm_t "仓库缺少 Release.gpg，拒绝使用未签名仓库（可用 APM_INSECURE=1 跳过）" "Repository has no Release.gpg; refusing unsigned repository (set APM_INSECURE=1 to skip)")"
-        fi
-        if ! _apm_verify_release "$tmp/Release" "$repo"; then
+        apm_step "$(apm_t "获取 Release" "Fetching Release")" \
+            apm_http_get "$repo/Release" "$tmp/Release" ||
+            {
+                trap - EXIT
+                rm -rf -- "$tmp"
+                die "$(apm_t "无法获取仓库元数据: $repo" "Failed to fetch repository metadata: $repo")"
+            }
+        apm_step "$(apm_t "获取 Release.gpg" "Fetching Release.gpg")" \
+            apm_http_get "$repo/Release.gpg" "$tmp/Release.gpg" ||
+            {
+                trap - EXIT
+                rm -rf -- "$tmp"
+                die "$(apm_t "仓库缺少 Release.gpg，拒绝使用未签名仓库（可用 APM_INSECURE=1 跳过）" "Repository has no Release.gpg; refusing unsigned repository (set APM_INSECURE=1 to skip)")"
+            }
+        if [ "$APM_INSECURE" = "1" ]; then
+            apm_step "$(apm_t "校验 Release 签名（已跳过：APM_INSECURE=1）" "Verifying Release signature (skipped: APM_INSECURE=1)")" true
+        elif ! apm_step "$(apm_t "校验 Release 签名" "Verifying Release signature")" \
+            _apm_verify_release "$tmp/Release" "$repo"; then
             trap - EXIT
             rm -rf -- "$tmp"
             die "$(apm_t "仓库签名校验失败: $repo/Release" "Repository signature verification failed: $repo/Release")"
         fi
         release_file="$tmp/Release"
-        log.info "$(apm_tk repo.release_verified "Release 签名校验通过" "Release signature verified")"
     fi
 
     # 选择索引文件：优先 Packages.xz，其次 Packages.gz / Packages
@@ -290,18 +361,25 @@ apm_repo_update() {
         die "$(apm_t "仓库元数据中没有 Packages 索引" "Repository metadata has no Packages index")"
     }
 
-    log.info "$(printf "$(apm_tk repo.download_index "下载索引 %s" "Downloading index %s")" "$index_name")"
-    apm_http_get "$repo/$index_name" "$tmp/$index_name" ||
-        die "$(apm_t "下载索引失败: $repo/$index_name" "Failed to download index: $repo/$index_name")"
-
-    local actual
-    actual="$(sha256sum "$tmp/$index_name" | cut -d' ' -f1)"
-    if [ "$actual" != "$index_hash" ]; then
-        trap - EXIT
-        rm -rf -- "$tmp"
-        die "$(apm_t "索引 SHA256 校验失败: $index_name" "Index SHA256 verification failed: $index_name")"
+    local index_label
+    index_label="$(printf "$(apm_tk repo.download_index "下载索引 %s" "Downloading index %s")" "$index_name")"
+    if [ -n "$index_size" ] && [ "$index_size" -gt 0 ] 2>/dev/null; then
+        index_label="$index_label（$(apm_human_size "$index_size")）"
     fi
-    log.info "$(apm_tk repo.index_verified "索引 SHA256 校验通过" "Index SHA256 verified")"
+    apm_step "$index_label" apm_http_get "$repo/$index_name" "$tmp/$index_name" ||
+        {
+            trap - EXIT
+            rm -rf -- "$tmp"
+            die "$(apm_t "下载索引失败: $repo/$index_name" "Failed to download index: $repo/$index_name")"
+        }
+
+    apm_step "$(apm_t "校验索引 SHA256" "Verifying index SHA256")" \
+        _apm_check_sha256 "$tmp/$index_name" "$index_hash" ||
+        {
+            trap - EXIT
+            rm -rf -- "$tmp"
+            die "$(apm_t "索引 SHA256 校验失败: $index_name" "Index SHA256 verification failed: $index_name")"
+        }
     if [ -n "$index_size" ]; then
         local actual_size
         actual_size="$(wc -c < "$tmp/$index_name" | tr -d ' ')"
@@ -309,15 +387,21 @@ apm_repo_update() {
             log.warn "$(apm_t "索引大小与元数据不一致（$actual_size != $index_size）" "Index size differs from metadata ($actual_size != $index_size)")"
     fi
 
-    case "$index_name" in
-        *.gz) gzip -dc "$tmp/$index_name" > "$tmp/Packages" || die "$(apm_t "解压索引失败" "Failed to decompress index")" ;;
-        *.xz) xz -dc "$tmp/$index_name" > "$tmp/Packages" || die "$(apm_t "解压索引失败" "Failed to decompress index")" ;;
-        *) cp -f "$tmp/$index_name" "$tmp/Packages" ;;
-    esac
-
+    # 解压索引时直接写到最终位置所在的分区，不要落在 /tmp（很多发行版是
+    # tmpfs，大索引会把内存顶起来）。先写临时文件名，校验完再原子替换。
     mkdir -p "$APM_LISTS_DIR" || die "$(apm_t "无法写入 $APM_LISTS_DIR" "Cannot write to $APM_LISTS_DIR")"
+    local packages_tmp="$APM_LISTS_DIR/.Packages.tmp"
+    apm_step "$(apm_t "解压索引" "Decompressing index")" \
+        _apm_decompress_index "$index_name" "$tmp/$index_name" "$packages_tmp" ||
+        {
+            rm -f -- "$packages_tmp"
+            trap - EXIT
+            rm -rf -- "$tmp"
+            die "$(apm_t "解压索引失败" "Failed to decompress index")"
+        }
+
     cp -f "$tmp/$index_name" "$APM_LISTS_DIR/$index_name"
-    mv -f "$tmp/Packages" "$APM_PACKAGES_FILE"
+    mv -f "$packages_tmp" "$APM_PACKAGES_FILE"
     cp -f "$release_file" "$APM_INRELEASE_FILE"
 
     local count
@@ -335,11 +419,20 @@ apm_repo_update() {
     chmod 0644 -- "$APM_LISTS_DIR/$index_name" "$APM_PACKAGES_FILE" \
         "$APM_INRELEASE_FILE" "$APM_REPO_META" 2>/dev/null || true
     declare -F apm_compat_legacy_paths >/dev/null 2>&1 && apm_compat_legacy_paths || true
-    log.info "$(printf "$(apm_tk repo.index_updated "仓库索引已更新（%s 个软件包）" "Repository index updated (%s packages)")" "$count")"
+    printf '\n%s\n' "$(printf "$(apm_tk repo.index_updated "仓库索引已更新（%s 个软件包）" "Repository index updated (%s packages)")" "$count")" >&2
+}
+# 应用已缓存的下载配置（不联网）。
+# apm install/upgrade/download/ssinstall 不会走 apm update，如果只在 update 里
+# 解析 apt-fast.conf，这些命令就会一直用内置默认值，本地覆盖也不生效。
+apm_aptss_conf_apply() {
+    if [ -s "$APM_APTFAST_CONF" ] || [ -s "$APM_APTFAST_LOCAL" ]; then
+        _apm_aptss_conf_parse
+    fi
 }
 
 # 索引不存在时自动拉取一次（类似 aptss 首次使用自动 update）
 apm_repo_ensure() {
+    apm_aptss_conf_apply
     if [ -e "$APM_PACKAGES_FILE" ] && [ ! -r "$APM_PACKAGES_FILE" ]; then
         log.warn "$(apm_t "仓库索引不可读，请运行 sudo apm update 修复权限" "Repository index is not readable; run sudo apm update to repair permissions")"
         return 1

@@ -780,76 +780,97 @@ apm_launch() {
 # =============================================================================
 apm_debug_info() {
     _section() { printf '\n== %s ==\n' "$*"; }
+    # 标签自带冒号；中文按字节补空格会歪，所以不做列对齐
+    _kv() { printf '%s %s\n' "$1" "$2"; }
+    local _unknown
+    _unknown="$(apm_t "未知" "unknown")"
 
-    printf 'APM 调试信息（%s）\n' "$APM_VERSION"
+    printf '%s\n' "$(printf "$(apm_t "APM 调试信息（%s）" "APM debug information (%s)")" "$APM_VERSION")"
 
-    _section "主机"
-    printf '内核:       %s\n' "$(uname -srm)"
-    printf '发行版:     %s\n' "$( . /etc/os-release 2>/dev/null && printf '%s (%s %s)' "${PRETTY_NAME:-未知}" "${ID:-?}" "${VERSION_ID:-}"; )"
-    printf '架构:       %s（APM 识别为 %s）\n' "$(uname -m)" "$APM_ARCH"
-    printf '桌面/会话:  %s / %s\n' "${XDG_CURRENT_DESKTOP:-未知}" "${XDG_SESSION_TYPE:-未知}"
-    printf '用户:       %s (uid=%s, euid=%s)\n' "$(id -un)" "$(id -u)" "$EUID"
-    printf 'Shell:      %s\n' "${SHELL:-未知}"
-    printf '工作目录:   %s\n' "$(pwd)"
-    printf 'PATH:       %s\n' "$PATH"
-    printf 'XDG 目录:   DATA_HOME=%s CONFIG_HOME=%s RUNTIME_DIR=%s\n' \
-        "${XDG_DATA_HOME:-未设置}" "${XDG_CONFIG_HOME:-未设置}" "${XDG_RUNTIME_DIR:-未设置}"
-    printf '权限:       %s\n' "$([ "$(id -u)" = "0" ] && echo root || echo 非 root（安装/卸载需要 sudo）)"
+    _section "$(apm_t "主机" "Host")"
+    _kv "$(apm_t "内核:" "Kernel:")" "$(uname -srm)"
+    _kv "$(apm_t "发行版:" "Distro:")" "$( . /etc/os-release 2>/dev/null && printf '%s (%s %s)' "${PRETTY_NAME:-$_unknown}" "${ID:-?}" "${VERSION_ID:-}"; )"
+    _kv "$(apm_t "架构:" "Arch:")" "$(printf "$(apm_t "%s（APM 识别为 %s）" "%s (APM reports %s)")" "$(uname -m)" "$APM_ARCH")"
+    _kv "$(apm_t "桌面/会话:" "Desktop/session:")" "$(printf '%s / %s' "${XDG_CURRENT_DESKTOP:-$_unknown}" "${XDG_SESSION_TYPE:-$_unknown}")"
+    _kv "$(apm_t "用户:" "User:")" "$(printf '%s (uid=%s, euid=%s)' "$(id -un)" "$(id -u)" "$EUID")"
+    _kv "Shell:" "${SHELL:-$_unknown}"
+    _kv "$(apm_t "工作目录:" "Working dir:")" "$(pwd)"
+    _kv "PATH:" "$PATH"
+    _kv "$(apm_t "XDG 目录:" "XDG dirs:")" "$(printf 'DATA_HOME=%s CONFIG_HOME=%s RUNTIME_DIR=%s' \
+        "${XDG_DATA_HOME:-$(apm_t "未设置" "unset")}" "${XDG_CONFIG_HOME:-$(apm_t "未设置" "unset")}" \
+        "${XDG_RUNTIME_DIR:-$(apm_t "未设置" "unset")}")"
+    if [ "$(id -u)" = "0" ]; then
+        _kv "$(apm_t "权限:" "Privileges:")" "root"
+    else
+        _kv "$(apm_t "权限:" "Privileges:")" "$(apm_t "非 root（安装/卸载需要 sudo）" "non-root (sudo required to install/remove)")"
+    fi
 
     _section "APM"
-    printf '版本:       %s\n' "$APM_VERSION"
-    printf '程序目录:   %s\n' "$_apm_lib_dir"
-    printf '数据目录:   %s\n' "$APM_STATE_DIR"
-    printf '配置目录:   %s\n' "$APM_CONF_DIR"
+    _kv "$(apm_t "版本:" "Version:")" "$APM_VERSION"
+    _kv "$(apm_t "程序目录:" "Program dir:")" "$_apm_lib_dir"
+    _kv "$(apm_t "数据目录:" "Data dir:")" "$APM_STATE_DIR"
+    _kv "$(apm_t "配置目录:" "Config dir:")" "$APM_CONF_DIR"
     if [ "$APM_LISTS_DIR" != "$APM_CONF_DIR/lists" ]; then
-        printf '            （正在使用旧布局 %s，安装/升级后会自动迁移）\n' "$APM_STATE_DIR"
+        printf '%s\n' "$(printf "$(apm_t "            （正在使用旧布局 %s，安装/升级后会自动迁移）" "            (legacy layout %s in use; migrated automatically on install/upgrade)")" "$APM_STATE_DIR")"
     fi
-    printf '仓库地址:   %s\n' "$(apm_repo_url 2>/dev/null || echo 未知)"
-    printf '仓库索引:   %s\n' "$(
+    _kv "$(apm_t "仓库地址:" "Repository:")" "$(apm_repo_url 2>/dev/null || printf '%s' "$_unknown")"
+    printf '%s %s\n' "$(apm_t "仓库索引:" "Index:")" "$(
         if [ -s "$APM_PACKAGES_FILE" ]; then
             n="$(grep -c '^Package: ' "$APM_PACKAGES_FILE" 2>/dev/null || echo 0)"
-            t="$(apm_repo_meta_value updated_text 2>/dev/null || echo 未知)"
-            printf '%s 个包，更新于 %s' "$n" "$t"
+            t="$(apm_repo_meta_value updated_text 2>/dev/null || printf '%s' "$_unknown")"
+            printf "$(apm_t "%s 个包，更新于 %s" "%s packages, updated %s")" "$n" "$t"
         else
-            printf '尚未更新（apm update）'
+            apm_t "尚未更新（apm update）" "not updated yet (run apm update)"
         fi
     )"
-    printf '公钥:       %s\n' "$(apm_repo_keyring 2>/dev/null || echo '未找到（需 gpgv 校验）')"
-    printf '签名校验:   %s\n' "$([ "$APM_INSECURE" = "1" ] && echo '已禁用（APM_INSECURE=1）' || echo 启用)"
-    printf '已安装:     %s 个\n' "$(apm_db_count)"
+    _kv "$(apm_t "公钥:" "Keyring:")" "$(apm_repo_keyring 2>/dev/null || apm_t "未找到（需 gpgv 校验）" "not found (gpgv needed for verification)")"
+    if [ "$APM_INSECURE" = "1" ]; then
+        _kv "$(apm_t "签名校验:" "Signature check:")" "$(apm_t "已禁用（APM_INSECURE=1）" "disabled (APM_INSECURE=1)")"
+    else
+        _kv "$(apm_t "签名校验:" "Signature check:")" "$(apm_t "启用" "enabled")"
+    fi
+    _kv "$(apm_t "已安装:" "Installed:")" "$(printf "$(apm_t "%s 个" "%s package(s)")" "$(apm_db_count)")"
     local p
     for p in $(apm_db_list); do
         printf '  - %-32s %-18s %s%s\n' "$p" "$(apm_db_version "$p")" \
             "$(apm_db_arch "$p")" "$([ "$(apm_db_held "$p")" = "1" ] && echo ' [hold]')"
     done
-    printf '数据占用:   %s\n' "$(du -sh -- "$APM_STATE_DIR" 2>/dev/null | cut -f1 || echo 未知)"
-    printf '下载缓存:   %s\n' "$(du -sh -- "$APM_CACHE_DIR" 2>/dev/null | cut -f1 || echo 0)"
+    local data_size cache_size
+    data_size="$(du -sh -- "$APM_STATE_DIR" 2>/dev/null | cut -f1)"
+    cache_size="$(du -sh -- "$APM_CACHE_DIR" 2>/dev/null | cut -f1)"
+    _kv "$(apm_t "数据占用:" "Data size:")" "${data_size:-$_unknown}"
+    _kv "$(apm_t "下载缓存:" "Download cache:")" "${cache_size:-0}"
     if [ -s "$APM_APTFAST_CONF" ] || [ -s "$APM_APTFAST_LOCAL" ]; then
-        _apm_aptss_conf_parse >/dev/null 2>&1 || true
+        _apm_aptss_conf_parse >/dev/null || true
     fi
     if [ -s "$APM_APTFAST_LOCAL" ]; then
-        printf '配置覆盖:   %s（已启用，优先于服务端 apt-fast.conf）\n' "$APM_APTFAST_LOCAL"
+        _kv "$(apm_t "配置覆盖:" "Config override:")" "$(printf "$(apm_t "%s（已启用，优先于服务端 apt-fast.conf）" "%s (enabled; takes precedence over server apt-fast.conf)")" "$APM_APTFAST_LOCAL")"
     else
-        printf '配置覆盖:   %s（未启用）\n' "$APM_APTFAST_LOCAL"
+        _kv "$(apm_t "配置覆盖:" "Config override:")" "$(printf "$(apm_t "%s（未启用）" "%s (not enabled)")" "$APM_APTFAST_LOCAL")"
     fi
-    printf '下载参数:   split=%s minsplit=%s piece=%s retry=%s maxnum=%s maxconn=%s\n' \
-        "$APM_SPLITCON" "$APM_MINSPLITSZ" "$APM_PIECEALGO" "$APM_MAXRETRY" "$APM_MAXNUM" "$APM_MAXCONPERSRV"
-    local mirrors mirror_count
+    _kv "$(apm_t "下载参数:" "Download params:")" "$(printf 'split=%s minsplit=%s piece=%s retry=%s maxnum=%s maxconn=%s' \
+        "$APM_SPLITCON" "$APM_MINSPLITSZ" "$APM_PIECEALGO" "$APM_MAXRETRY" "$APM_MAXNUM" "$APM_MAXCONPERSRV")"
+    local mirrors mirror_count mirror_hint=""
     mirrors="$(apm_mirror_urls "$(apm_repo_url 2>/dev/null)" 2>/dev/null)"
     mirror_count="$(printf '%s\n' "$mirrors" | grep -c . || true)"
-    printf '下载镜像:   %s 个%s\n' "${mirror_count:-0}" \
-        "$([ "${mirror_count:-0}" -gt 0 ] 2>/dev/null && printf '（%s）' "$(printf '%s\n' "$mirrors" | head -n 2 | tr '\n' ' ')...")"
+    if [ "${mirror_count:-0}" -gt 0 ] 2>/dev/null; then
+        mirror_hint="$(printf '%s\n' "$mirrors" | head -n 2 | tr '\n' ' ')"
+        mirror_hint="$(printf "$(apm_t "（%s）" " (%s)")" "${mirror_hint}...")"
+    fi
+    _kv "$(apm_t "下载镜像:" "Mirrors:")" "$(printf "$(apm_t "%s 个%s" "%s mirror(s)%s")" "${mirror_count:-0}" "$mirror_hint")"
 
-    _section "运行环境"
-    printf 'bwrap:         %s\n' "$(command -v bwrap || echo 未安装)"
-    printf 'fuse-overlayfs: %s\n' "$(command -v fuse-overlayfs || echo 未安装)"
-    printf 'curl:          %s\n' "$(command -v curl || echo 未安装)"
-    printf 'aria2c:        %s\n' "$(command -v aria2c || echo 未安装（将使用 curl）)"
-    printf 'gpgv:          %s\n' "$(command -v gpgv || echo 未安装)"
-    printf 'tar/xz/zstd:   %s / %s / %s\n' "$(command -v tar || echo 未安装)" \
-        "$(command -v xz || echo 未安装)" "$(command -v zstd || echo 未安装)"
+    _section "$(apm_t "运行环境" "Runtime")"
+    _kv "bwrap:" "$(command -v bwrap || apm_t "未安装" "not installed")"
+    _kv "fuse-overlayfs:" "$(command -v fuse-overlayfs || apm_t "未安装" "not installed")"
+    _kv "curl:" "$(command -v curl || apm_t "未安装" "not installed")"
+    _kv "aria2c:" "$(command -v aria2c || apm_t "未安装（将使用 curl）" "not installed (curl will be used)")"
+    _kv "gpgv:" "$(command -v gpgv || apm_t "未安装" "not installed")"
+    _kv "tar/xz/zstd:" "$(printf '%s / %s / %s' \
+        "$(command -v tar || apm_t "未安装" "not installed")" \
+        "$(command -v xz || apm_t "未安装" "not installed")" \
+        "$(command -v zstd || apm_t "未安装" "not installed")")"
 
-    _section "base 环境"
+    _section "$(apm_t "base 环境" "Base environments")"
     local base_found=0 d
     for d in "$APM_STATE_DIR"/*/files/ace-env; do
         [ -d "$d" ] || continue
@@ -857,24 +878,24 @@ apm_debug_info() {
         printf '  %-32s %s %s\n' "$(basename -- "$(dirname -- "$(dirname -- "$d")")")" \
             "$(du -sh -- "$d" 2>/dev/null | cut -f1)" \
             "$(if [ -e "$d/finish.flag" ] || [ -x "$d/usr/bin/bash" ] || [ -x "$d/bin/bash" ]; then
-                   echo '[已初始化]'
+                   apm_t "[已初始化]" "[initialized]"
                else
-                   echo '[未初始化?]'
+                   apm_t "[未初始化?]" "[not initialized?]"
                fi)"
     done
-    [ "$base_found" = "1" ] || printf '  （无）\n'
+    [ "$base_found" = "1" ] || printf '  %s\n' "$(apm_t "（无）" "(none)")"
 
-    _section "overlay 挂载"
+    _section "$(apm_t "overlay 挂载" "Overlay mounts")"
     if command -v mountpoint >/dev/null 2>&1; then
         local line
         while IFS= read -r line; do
             printf '  %s\n' "$line"
         done < <(mount 2>/dev/null | grep -F 'apm-run' || true)
     else
-        printf '  未安装 mountpoint（util-linux）\n'
+        printf '  %s\n' "$(apm_t "未安装 mountpoint（util-linux）" "mountpoint not installed (util-linux)")"
     fi
 
-    _section "环境变量覆盖"
+    _section "$(apm_t "环境变量覆盖" "Environment overrides")"
     local shown=0 v
     for v in APM_ROOT APM_STATE_DIR APM_REPO_URL APM_SPARK_URL APM_KEYRING \
              APM_INSECURE APM_DEBUG APM_NO_TRIGGERS APM_DOWNLOAD_ENGINE APM_HOME_DIRS; do
@@ -883,7 +904,7 @@ apm_debug_info() {
             shown=1
         fi
     done
-    [ "$shown" = "1" ] || printf '  （无）\n'
+    [ "$shown" = "1" ] || printf '  %s\n' "$(apm_t "（无）" "(none)")"
 
     printf '\n'
     return 0

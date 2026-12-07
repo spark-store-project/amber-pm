@@ -470,6 +470,52 @@ _apm_dl_progress_enabled() {
     [ -t 2 ]
 }
 
+# ---------------------------------------------------------------------------
+# 步骤显示：TTY 下转圈，结束后打 ✓/✗；非 TTY 退化成普通日志行。
+#
+# 命令在当前 shell 里执行（像 apm_aptss_conf_load 这种会改 APM_* 变量的步骤
+# 不能丢状态），输出先收集到临时文件；成功时只回放其中的 WARN 行，失败时全部回放。
+# ---------------------------------------------------------------------------
+_apm_spin_loop() { # 标签 父进程PID
+    local label="$1" parent="$2" i=0
+    local -a frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    while kill -0 "$parent" 2>/dev/null; do
+        printf '\r\033[K\033[36m%s\033[0m %s' "${frames[i]}" "$label" >&2
+        i=$(( (i + 1) % 10 ))
+        sleep 0.1
+    done
+}
+
+apm_step() { # 标签 命令...
+    local label="$1"
+    shift
+    local rc log spin
+    if ! _apm_dl_progress_enabled; then
+        printf '  %s\n' "$label" >&2
+        "$@"
+        return $?
+    fi
+    log="$(mktemp "${TMPDIR:-/tmp}/apm-step.XXXXXX" 2>/dev/null || echo /dev/null)"
+    _apm_spin_loop "$label" $$ &
+    spin=$!
+    "$@" >"$log" 2>&1
+    rc=$?
+    kill "$spin" 2>/dev/null
+    wait "$spin" 2>/dev/null
+    printf '\r\033[K' >&2
+    if [ "$rc" -eq 0 ]; then
+        if [ "$log" != "/dev/null" ] && grep -q 'WARN' "$log" 2>/dev/null; then
+            grep 'WARN' "$log" | sed 's/^/    /' >&2
+        fi
+        printf '  \033[32m✓\033[0m %s\n' "$label" >&2
+    else
+        printf '  \033[31m✗\033[0m %s\n' "$label" >&2
+        [ "$log" != "/dev/null" ] && [ -s "$log" ] && sed 's/^/    /' "$log" >&2
+    fi
+    [ "$log" != "/dev/null" ] && rm -f -- "$log"
+    return "$rc"
+}
+
 _apm_dl_now_ms() {
     local n
     n="$(date +%s%3N 2>/dev/null)" || n=""
@@ -569,8 +615,13 @@ _apm_dl_render() { # label got total servers conns done [speed]
     [ -n "$conns" ] && suffix="${suffix} $(apm_t "连" "conn")${conns}"
     [ "$done" = "1" ] && suffix="${suffix} $(apm_t "完成" "done")"
     [ "$done" = "2" ] && suffix="${suffix} $(apm_t "失败" "failed")"
+    local extra="${8:-}"
+    [ -n "$extra" ] && suffix="${suffix:+$suffix }$extra"
 
-    local task="[${APM_DL_TASK_INDEX}/${APM_DL_TASK_TOTAL}]"
+    local task=""
+    if [ "${APM_DL_TASK_TOTAL:-1}" -gt 1 ] 2>/dev/null; then
+        task="[${APM_DL_TASK_INDEX}/${APM_DL_TASK_TOTAL}] "
+    fi
     local fixed speed_part
     speed_part="${speed_h}/s"
 
@@ -579,17 +630,17 @@ _apm_dl_render() { # label got total servers conns done [speed]
     [ "$max_len" -lt 40 ] && max_len=40
 
     # 空间不够时依次：去掉速度、缩短标签；优先保留进度和源/连接
-    fixed="${task} ${label} ${pct_s}  ${sizes}  ${speed_part}  ${suffix}"
+    fixed="${task}${label} ${pct_s}  ${sizes}  ${speed_part}  ${suffix}"
     if [ "${#fixed}" -gt "$((max_len - 4))" ]; then
         speed_part=""
-        fixed="${task} ${label} ${pct_s}  ${sizes}  ${suffix}"
+        fixed="${task}${label} ${pct_s}  ${sizes}  ${suffix}"
     fi
     if [ "${#fixed}" -gt "$((max_len - 4))" ]; then
         local over=$(( ${#fixed} - (max_len - 4) + 2 ))
         local new_len=$(( ${#label} - over ))
         [ "$new_len" -lt 4 ] && new_len=4
         label="${label:0:new_len}"
-        fixed="${task} ${label} ${pct_s}  ${sizes}  ${suffix}"
+        fixed="${task}${label} ${pct_s}  ${sizes}  ${suffix}"
     fi
 
     # 剩余空间给进度条；空间太小就只显示百分比，不强行放进度条
@@ -606,9 +657,9 @@ _apm_dl_render() { # label got total servers conns done [speed]
         bar="${bar// /█}"
         printf -v empty '%*s' "$empty_n" ''
         empty="${empty// /░}"
-        fixed="${task} ${label} ${pct_s} [${bar}${empty}] ${sizes}  ${speed_part:+${speed_part}  }${suffix}"
+        fixed="${task}${label} ${pct_s} [${bar}${empty}] ${sizes}  ${speed_part:+${speed_part}  }${suffix}"
     else
-        fixed="${task} ${label} ${pct_s}  ${sizes}  ${speed_part:+${speed_part}  }${suffix}"
+        fixed="${task}${label} ${pct_s}  ${sizes}  ${speed_part:+${speed_part}  }${suffix}"
     fi
 
     # 极窄终端兜底，保证绝不换行
@@ -630,6 +681,7 @@ _apm_dl_progress_begin() { # label total servers conns [noinc]
     fi
     [ "${APM_DL_TASK_TOTAL:-0}" -ge 1 ] 2>/dev/null || APM_DL_TASK_TOTAL=1
     APM_DL_LAST_BYTES=""
+    APM_DL_LAST_PCT=0
     APM_DL_LAST_MS="$(_apm_dl_now_ms)"
     APM_DL_ACTIVE=1
     _apm_cursor_hide
@@ -698,6 +750,13 @@ _apm_json_field() { # json field
     printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\([^"]*\)".*/\1/p'
 }
 
+# 直接把 JSON 请求体发到 aria2（system.multicall 用；token 在每个子调用里）
+_apm_aria2_rpc_raw() { # port 请求体
+    local port="$1" body="$2"
+    curl -fsS --max-time 5 -H 'Content-Type: application/json' \
+        -d "$body" "http://127.0.0.1:$port/jsonrpc" 2>/dev/null
+}
+
 _apm_aria2_rpc() { # port secret method extra_params
     local port="$1" secret="$2" method="$3" extra="${4:-}"
     curl -fsS --max-time 3 -H 'Content-Type: application/json' 2>/dev/null \
@@ -710,14 +769,17 @@ _apm_aria2_rpc() { # port secret method extra_params
 #   - 启动后用带 token 的 getVersion 校验，只有返回 result 的才是我们自己的实例；
 #   - 校验失败就换端口重试，绝不会把别人的 RPC 当成自己的。
 # 成功时设置 _APM_RPC_PORT / _APM_RPC_SECRET / _APM_RPC_PID
-_apm_aria2_start_rpc() {
+_apm_aria2_start_rpc() { # [并发下载数]
+    local maxc="${1:-1}"
+    case "$maxc" in '' | *[!0-9]*) maxc=1 ;; esac
+    [ "$maxc" -ge 1 ] || maxc=1
     local attempt port secret i resp
     for ((attempt = 1; attempt <= 5; attempt++)); do
         port="$(_apm_free_port)"
         secret="apm${RANDOM}${RANDOM}$$${attempt}"
         aria2c --no-conf --enable-rpc=true --rpc-listen-all=false \
             --rpc-listen-port="$port" --rpc-secret="$secret" \
-            --max-concurrent-downloads=1 --summary-interval=0 \
+            --max-concurrent-downloads="$maxc" --summary-interval=0 \
             --console-log-level=error --file-allocation=none \
             --log="${_APM_ARIA2_LOG:-/dev/null}" --log-level=warn \
             >/dev/null 2>>"${_APM_RPC_LOG:-/dev/null}" &

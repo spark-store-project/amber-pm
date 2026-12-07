@@ -175,6 +175,17 @@ chmod 0775 "$d/usr" "$d/usr/bin"
 touch -d '2021-06-07 08:09:10' "$d/usr" "$d/usr/bin"
 make_deb "$REPO/pool/evil-path_1.0_all.deb" evil-path 1.0 "" "$d"
 
+# ---- big-app（大 payload：解包必须流式，不能把 data.tar 解压到 TMPDIR） ----
+# data.tar 解压后 16 MiB；旧实现会在 TMPDIR 里生成同样大的临时 tar，
+# 而多数发行版 /tmp 是 tmpfs，装大软件（如 wps-office 解压后约 3 GiB）时会把内存打爆。
+d="$(pkg_data big-app)"
+mkdir -p "$d/var/lib/apm/big-app/files/core"
+for i in $(seq -w 0 15); do
+    head -c 1048576 /dev/zero > "$d/var/lib/apm/big-app/files/core/blob-$i"
+done
+make_deb "$REPO/pool/big-app_1.0_all.deb" big-app 1.0 "" "$d"
+rm -rf "$WORK/data/big-app"
+
 # ---------------------------------------------------------------------------
 # 假仓库索引 + aptss 服务配置
 # ---------------------------------------------------------------------------
@@ -241,10 +252,10 @@ run_apm() {
         APM_SPARK_URL="file://$SPARK" \
         APM_HOME_DIRS="$HOMES" \
         APM_NO_TRIGGERS=1 \
-        APM_DEBUG=0 \
+        APM_DEBUG="${APM_DEBUG:-0}" \
         APM_BASE_INIT_FORCE=1 \
         APM_TEST_INIT_MARKER="$WORK/init.marker" \
-        APM_DOWNLOAD_ENGINE=curl \
+        APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-curl}" \
         bash "$APM_MAIN" "$@" 2>&1
 }
 state() { printf '%s\n' "$ROOT/var/lib/apm"; }
@@ -290,9 +301,12 @@ assert_file "$(state)/apm-conf/db/legacy-marker" "旧 db 目录迁移到 apm-con
 assert_file "$(state)/apm-conf/lists/legacy-marker" "旧 lists 目录迁移到 apm-conf"
 assert_file "$(state)/apm-conf/cache/legacy-marker" "旧 cache 目录迁移到 apm-conf"
 assert_no_file "$ROOT/var/lib/apm/db" "旧 db 目录已移除"
-assert_contains "apm update 成功" "$out" "InRelease 签名校验通过"
+assert_contains "apm update 成功" "$out" "校验 InRelease 签名"
 assert_contains "读取 aptss 服务配置" "$out" "获取星火服务配置"
 assert_contains "索引更新完成" "$out" "仓库索引已更新"
+assert_contains "步骤：获取 InRelease" "$out" "获取 InRelease"
+assert_contains "步骤：下载索引" "$out" "下载索引 Packages.xz"
+assert_contains "步骤：解压索引" "$out" "解压索引"
 assert_file "$(state)/apm-conf/lists/Packages" "索引文件已保存"
 assert_file "$SPARK/apt-fast.conf" "服务配置已缓存"
 assert_eq "Packages 对普通用户可读" "644" "$(stat -c %a "$(state)/apm-conf/lists/Packages")"
@@ -316,6 +330,9 @@ assert_contains "本地配置覆盖 split" "$out" "split=6"
 assert_contains "本地配置覆盖 maxnum" "$out" "maxnum=9"
 assert_contains "本地配置未写的 key 沿用服务端" "$out" "retry=1"
 assert_contains "本地 MIRRORS 生效" "$out" "local-mirror.example"
+# 下载类命令（不经过 apm update）也必须应用缓存的配置，而不是一直用内置默认值
+out="$( cd "$WORK" && APM_DEBUG=1 run_apm download --dry-run --print-uris fake-app )"
+assert_contains "下载时应用本地配置覆盖" "$out" "split=6"
 rm -f "$ROOT/etc/apm/apt-fast.conf"
 
 # ===========================================================================
@@ -344,6 +361,16 @@ assert_eq "安装不改动 /var/lib 权限" "700" "$(stat -c %a "$ROOT/var/lib")
 assert_eq "安装不改动 /var/lib 时间戳" "2020-01-02 03:04:05" "$(stat -c %y "$ROOT/var/lib" | cut -d. -f1)"
 assert_contains "安装 fake-app" "$out" "安装 fake-app 1.0"
 assert_contains "先安装依赖 fake-base" "$out" "安装 fake-base 1.0"
+assert_contains "解包前提示校验" "$out" "校验 fake-base 的包内容"
+assert_contains "解包前提示解包" "$out" "解包 fake-base"
+# 先把整批包下载完，再按依赖顺序安装
+last_dl="$(printf '%s\n' "$out" | grep -n '下载 ' | tail -1 | cut -d: -f1)"
+first_inst="$(printf '%s\n' "$out" | grep -n '安装 fake-base 1.0' | head -1 | cut -d: -f1)"
+if [ -n "$last_dl" ] && [ -n "$first_inst" ] && [ "$last_dl" -lt "$first_inst" ]; then
+    pass
+else
+    fail "下载与安装顺序不对（最后下载在第 ${last_dl:-?} 行，首次安装在第 ${first_inst:-?} 行）"
+fi
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "应用文件已安装"
 assert_eq "新目录沿用包内权限" "750" "$(stat -c %a "$(state)/fake-app")"
 legacy_icon_link="$(state)/apm/files/ace-env/var/lib/apm/fake-app"
@@ -381,6 +408,11 @@ out="$(run_apm install fake-app)"
 assert_contains "重复安装提示已是最新" "$out" "已是最新版本"
 out="$(run_apm reinstall -y fake-app)"
 assert_contains "reinstall 重新安装" "$out" "重新安装 1.0"
+# 并行下载路径（一个 aria2 进程 + 批量提交/查询）：清掉缓存让两个包都要重新下载
+rm -f "$(state)/apm-conf/cache/"*.deb
+out="$(APM_DOWNLOAD_ENGINE=aria2 APM_DEBUG=1 run_apm reinstall -y fake-app fake-base)"
+assert_contains "并行下载路径生效" "$out" "并行下载"
+assert_contains "并行下载后重装成功" "$out" "重新安装 1.0"
 
 # ===========================================================================
 # 4. addon 安装/卸载（登记文件在 base 目录里，靠文件清单清理）
@@ -415,6 +447,27 @@ run_apm remove -y evil-path >/dev/null
 assert_no_file "$ROOT/usr/bin/apm-evil" "卸载时删除越界文件"
 
 # ===========================================================================
+# 5.1 大包解包必须流式：不能把 data.tar 解压到 TMPDIR
+#     （多数发行版 /tmp 是 tmpfs，整包解压等于把包内容塞进内存）
+# ===========================================================================
+# 用 RLIMIT_FSIZE 给单文件大小加个上限：流式实现只写 1 MiB 的包内文件和
+# 很小的清单；旧实现会在 TMPDIR 里解出 16 MiB 的临时 tar，直接写失败。
+big_tmpdir="$WORK/tmpdir-big"
+mkdir -p "$big_tmpdir"
+if ( ulimit -f 4096; TMPDIR="$big_tmpdir" run_apm install -y big-app ) > "$WORK/big-app.out" 2>&1; then
+    pass
+else
+    fail "大包安装失败：解包时把 data.tar 解压到了 TMPDIR（/tmp 常为 tmpfs，会打爆内存）"
+fi
+out="$(cat "$WORK/big-app.out")"
+assert_contains "安装 big-app" "$out" "安装 big-app 1.0"
+assert_file "$(state)/big-app/files/core/blob-00" "大包文件已安装"
+assert_eq "大包文件大小正确" "1048576" "$(stat -c %s "$(state)/big-app/files/core/blob-00")"
+assert_eq "TMPDIR 里没有大文件" "" "$(find "$big_tmpdir" -type f -size +4M -print -quit)"
+run_apm remove -y big-app >/dev/null
+assert_no_file "$(state)/big-app" "大包卸载后目录已删除"
+
+# ===========================================================================
 # 6. 升级（旧文件清理 + 版本更新）
 # ===========================================================================
 # 发布 fake-app 2.0：替换仓库里的 1.0 并重建索引
@@ -425,6 +478,14 @@ run_apm update >/dev/null
 
 out="$(run_apm upgrade)"
 assert_contains "升级 fake-app 到 2.0" "$out" "升级 1.0 -> 2.0"
+# 升级同样是先下载完再安装
+last_dl="$(printf '%s\n' "$out" | grep -n '下载 ' | tail -1 | cut -d: -f1)"
+first_inst="$(printf '%s\n' "$out" | grep -n '安装 fake-app 2.0' | head -1 | cut -d: -f1)"
+if [ -n "$last_dl" ] && [ -n "$first_inst" ] && [ "$last_dl" -lt "$first_inst" ]; then
+    pass
+else
+    fail "升级时下载与安装顺序不对（最后下载在第 ${last_dl:-?} 行，首次安装在第 ${first_inst:-?} 行）"
+fi
 assert_eq "数据库版本已更新" "2.0" "$(awk '$1=="Version:"{print $2; exit}' "$(state)/apm-conf/db/fake-app/status")"
 assert_file "$(state)/fake-app/files/core/opt/fake/only-in-2.0" "新版本文件已安装"
 assert_no_file "$(state)/fake-app/files/core/opt/fake/only-in-1.0" "旧版本文件已清理"
@@ -577,6 +638,12 @@ assert_contains "debug 打印主机信息" "$out" "== 主机 =="
 assert_contains "debug 打印 APM 信息" "$out" "== APM =="
 assert_contains "debug 打印仓库地址" "$out" "仓库地址"
 assert_not_contains "debug 不再进入交互环境" "$out" "apt "
+out="$(APM_TEST_LANG=en run_apm debug)"
+assert_contains "debug 英文主机信息" "$out" "== Host =="
+assert_contains "debug 英文仓库地址" "$out" "Repository:"
+assert_contains "debug 英文下载参数" "$out" "Download params:"
+assert_contains "debug 英文权限" "$out" "Privileges:"
+assert_not_contains "debug 英文输出不含中文标签" "$out" "仓库地址"
 
 # ===========================================================================
 # 11. 迁移（旧管理环境 → 新布局）
