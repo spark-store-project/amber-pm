@@ -736,7 +736,108 @@ out="$(run_apm install -y broken-dep)"
 assert_contains "无法满足依赖时给出明确错误" "$out" "无法满足依赖"
 
 # ===========================================================================
-# 13. convert 生成的 Icon 路径 + desktop-fix 修复历史坏路径
+# 13. 多版本索引：版本顺序任意，候选及下载字段必须来自同一最新 stanza
+# ===========================================================================
+MULTI="$WORK/multi-root"
+mkdir -p "$MULTI/var/lib/apm/apm-conf/lists"
+cat > "$MULTI/var/lib/apm/apm-conf/lists/Packages" <<'EOF'
+Package: multi-version
+Version: 1.9
+Architecture: all
+Depends: dep-old
+Filename: ./pool/old.deb
+Size: 10
+SHA256: old-hash
+Description: old candidate
+
+Package: multi-version
+Version: 1:1.0-1
+Architecture: all
+Depends: dep-new
+Filename: ./pool/new.deb
+Size: 30
+SHA256: new-hash
+Description: newest candidate
+
+Package: multi-version
+Version: 1.10
+Architecture: all
+Depends: dep-middle
+Filename: ./pool/middle.deb
+Size: 20
+SHA256: middle-hash
+Description: middle candidate
+EOF
+multi_query() {
+    env APM_ROOT="$MULTI" APM_REPO_URL=https://repo.example.test \
+        APM_LANG=en APM_NO_TRIGGERS=1 bash "$APM_MAIN" "$@" 2>&1
+}
+assert_contains "候选按 Debian epoch 比较而非索引顺序" "$(multi_query policy multi-version)" "1:1.0-1"
+out="$(multi_query show multi-version)"
+assert_contains "show 来自最新候选版本" "$out" "Version: 1:1.0-1"
+assert_contains "show 描述与版本一致" "$out" "Description: newest candidate"
+assert_contains "下载 URL、文件名及大小属于同一最新版本" \
+    "$(multi_query download --print-uris multi-version)" \
+    "'https://repo.example.test/pool/new.deb' ./new.deb 30"
+out="$(multi_query depends multi-version)"
+assert_contains "依赖来自最新候选" "$out" "dep-new"
+assert_not_contains "不混入旧候选依赖" "$out" "dep-old"
+assert_contains "列表使用同一最新候选" "$(multi_query list --all)" "1:1.0-1"
+out="$(APM_ROOT="$MULTI" bash -c '
+    source "$1/src/usr/libexec/apm/apm-lib.sh"
+    source "$1/src/usr/libexec/apm/apm-repo.sh"
+    apm_repo_sha256 multi-version
+' -- "$REPO_ROOT")"
+assert_eq "校验哈希来自最新候选" "new-hash" "$out"
+out="$(APM_ROOT="$MULTI" bash -c '
+    source "$1/src/usr/libexec/apm/apm-lib.sh"
+    source "$1/src/usr/libexec/apm/apm-repo.sh"
+    printf "%s|%s|%s|%s|%s\n" \
+        "$(apm_repo_version multi-version 1.9)" \
+        "$(apm_repo_depends multi-version 1.9)" \
+        "$(apm_repo_sha256 multi-version 1.9)" \
+        "$(apm_repo_filename multi-version 1.9)" \
+        "$(apm_repo_size multi-version 1.9)"
+' -- "$REPO_ROOT")"
+assert_eq "显式旧版本的版本、依赖、哈希、路径和大小一致" \
+    "1.9|dep-old|old-hash|./pool/old.deb|10" "$out"
+
+# 实际安装验证：默认选最新，显式降级/通配符指定版本，再回到最新候选。
+PINREPO="$WORK/pin-repo"
+PINROOT="$WORK/pin-root"
+mkdir -p "$PINREPO/pool"
+d="$(pkg_data version-choice)"
+for version in 1.0 2.0; do
+    printf '%s\n' "$version" > "$d/var/lib/apm/version-choice/version.txt"
+    make_deb "$PINREPO/pool/version-choice_${version}_all.deb" version-choice "$version" "" "$d"
+done
+(REPO="$PINREPO"; rebuild_repo)
+pin_query() {
+    env -u APM_STATE_DIR -u APM_CONF_DIR \
+        APM_ROOT="$PINROOT" APM_REPO_URL="file://$PINREPO" \
+        APM_LANG=en APM_INSECURE=1 APM_SPARK_URL="file://$SPARK" \
+        APM_NO_TRIGGERS=1 APM_DOWNLOAD_ENGINE=curl \
+        bash "$APM_MAIN" "$@" 2>&1
+}
+pin_query install -y version-choice > "$WORK/pin-install.out"
+assert_eq "乱序索引默认安装最高版本" "2.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+pin_query install -y version-choice=1.0 > "$WORK/pin-install.out"
+assert_eq "显式旧版本实际安装对应 payload" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+assert_eq "显式旧版本数据库记录一致" "1.0" \
+    "$(awk '$1=="Version:"{print $2; exit}' "$PINROOT/var/lib/apm/apm-conf/db/version-choice/status")"
+pin_query upgrade > "$WORK/pin-install.out"
+assert_eq "降级后 upgrade 回到最高候选" "2.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+pin_query install -y 'version-*=1.0' > "$WORK/pin-install.out"
+assert_eq "通配符指定版本实际安装旧版本" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+if pin_query install -y version-choice=9.9 > "$WORK/pin-install.out"; then
+    fail "不存在的显式版本应返回失败"
+else
+    pass
+fi
+assert_eq "不存在的显式版本不改动已安装内容" "1.0" "$(cat "$PINROOT/var/lib/apm/version-choice/version.txt")"
+
+# ===========================================================================
+# 14. convert 生成的 Icon 路径 + desktop-fix 修复历史坏路径
 # ===========================================================================
 # 从 amber-pm-convert 里抽出桌面文件处理函数，模拟一次转换，防止 "files/core"
 # 后面漏掉斜杠生成 .../files/coreusr/... 这种宿主上不存在的路径。

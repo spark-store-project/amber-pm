@@ -454,7 +454,7 @@ apm_repo_has_pkg() {
 apm_repo_field() { # pkg field [version]
     local pkg="$1" field="$2" want="${3:-}"
     [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 1
-    awk -v p="$pkg" -v f="$field" -v want="$want" '
+    apm_repo_stanza "$pkg" "$want" | awk -v p="$pkg" -v f="$field" -v want="$want" '
         BEGIN { RS = ""; FS = "\n" }
         {
             name = ""
@@ -483,7 +483,7 @@ apm_repo_field() { # pkg field [version]
             }
             print val
             exit
-        }' "$APM_PACKAGES_FILE"
+        }'
 }
 
 # 某包在索引中是否存在指定版本
@@ -535,12 +535,25 @@ apm_repo_names() {
     }' "$APM_PACKAGES_FILE" | sort -u
 }
 
-# 完整 stanza（用于 apm show）
-apm_repo_stanza() {
+# 完整 stanza（用于 apm show）；可指定精确版本，否则选择最高版本
+apm_repo_stanza() { # pkg [version]
     [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 0
-    awk -v p="$1" 'BEGIN{RS="";FS="\n"} {
-        for (i = 1; i <= NF; i++) if ($i == "Package: " p) { print; exit }
-    }' "$APM_PACKAGES_FILE"
+    local want="${2:-}" stanza version best="" best_version=""
+    # A standard Packages index can retain several versions in any order.
+    # All candidate fields must come from the same newest Debian version,
+    # unless the caller explicitly requests a particular version.
+    while IFS= read -r -d '' stanza; do
+        version="$(printf '%s\n' "$stanza" | awk '/^Version: / { print substr($0, 10); exit }')"
+        [ -n "$version" ] || continue
+        [ -z "$want" ] || [ "$version" = "$want" ] || continue
+        if [ -z "$best" ] || apm_vercmp_gt "$version" "$best_version"; then
+            best="$stanza"
+            best_version="$version"
+        fi
+    done < <(awk -v p="$1" 'BEGIN{RS="";FS="\n"} {
+        for (i = 1; i <= NF; i++) if ($i == "Package: " p) { printf "%s%c", $0, 0; break }
+    }' "$APM_PACKAGES_FILE")
+    [ -z "$best" ] || printf '%s\n' "$best"
 }
 
 # 搜索（名称或描述，忽略大小写）
