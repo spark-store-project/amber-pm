@@ -128,7 +128,9 @@ pkg_data() { # 包名 -> 输出数据目录路径（自动创建）
 
 # ---- fake-base（base 包：带 rootfs tarball 和 ace-init） ----
 d="$(pkg_data fake-base)"
-mkdir -p "$d/var/lib/apm/fake-base/files/bin" "$d/var/lib/apm/fake-base/files/amber-ce-tools"
+mkdir -p "$d/var/lib/apm/fake-base/files/bin" "$d/var/lib/apm/fake-base/files/amber-ce-tools" \
+         "$d/var/lib/apm/fake-base/files/ace-env/etc"
+printf 'fake-rootfs\n' > "$d/var/lib/apm/fake-base/files/ace-env/etc/os-release"
 printf 'this-is-a-fake-rootfs\n' | xz -c > "$d/var/lib/apm/fake-base/files/ace-env.tar.xz"
 cat > "$d/var/lib/apm/fake-base/files/bin/ace-init" <<'EOF'
 #!/bin/bash
@@ -276,6 +278,11 @@ run_apm() {
         APM_BASE_INIT_FORCE=1 \
         APM_TEST_INIT_MARKER="$WORK/init.marker" \
         APM_LOCK_TIMEOUT="${APM_LOCK_TIMEOUT:-}" \
+        APM_REPO_MAX_AGE="${APM_REPO_MAX_AGE:-}" \
+        APM_NO_AUTO_UPDATE="${APM_NO_AUTO_UPDATE:-}" \
+        APM_CACHE_MAX_MB="${APM_CACHE_MAX_MB:-}" \
+        APM_DISK_MARGIN_MB="${APM_DISK_MARGIN_MB:-}" \
+        APM_DISK_CHECK="${APM_DISK_CHECK:-}" \
         APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-curl}" \
         bash "$APM_MAIN" "$@" 2>&1
 }
@@ -632,6 +639,8 @@ out="$(run_apm ssinstall "$REPO/pool/fake-app_2.0_all.deb")"
 assert_contains "ssinstall 校验失败先刷新索引" "$out" "正在刷新仓库索引"
 assert_contains "ssinstall 校验并安装" "$out" "已按星火仓库校验"
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "ssinstall 安装文件存在"
+assert_eq "ssinstall 不残留 root-only 副本" "" \
+    "$(find "$(state)" -maxdepth 1 -name '.ssinstall.*' -print 2>/dev/null)"
 out="$(run_apm ssinstall fake-addon)"
 assert_contains "ssinstall 拒绝在线包名" "$out" "只支持本地 .deb"
 assert_not_contains "ssinstall 不询问确认" "$out" "是否继续"
@@ -1154,6 +1163,75 @@ assert_contains "锁释放后等待的写操作继续执行" "$(cat "$wait_out" 
 out="$(APM_LOCK_TIMEOUT=5 run_apm clean)"
 assert_contains "锁释放后写操作直接成功" "$out" "已清理"
 assert_file "$lockfile" "锁文件常驻（删除会让并发进程各拿一把锁）"
+
+# ===========================================================================
+# 18. 运维策略：索引 TTL、缓存上限、空间预检、无引用 base 回收
+# ===========================================================================
+# 清掉前面测试可能留下的包，保证本节从干净状态开始
+run_apm remove -y fake-app >/dev/null 2>&1 || true
+run_apm remove -y fake-addon >/dev/null 2>&1 || true
+run_apm remove -y fake-base >/dev/null 2>&1 || true
+
+# 18.1 索引 TTL：超过 APM_REPO_MAX_AGE 时自动刷新；可显式关闭
+sleep 2
+out="$(APM_REPO_MAX_AGE=1 run_apm install -y fake-app)"
+assert_contains "索引过期会自动刷新" "$out" "仓库索引已过期"
+assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "TTL 自动刷新后安装成功"
+assert_file "$(state)/fake-base" "依赖 base 随应用安装"
+
+sleep 2
+out="$(APM_REPO_MAX_AGE=1 APM_NO_AUTO_UPDATE=1 run_apm install -y fake-app)"
+assert_contains "APM_NO_AUTO_UPDATE=1 时不自动刷新" "$out" "APM_NO_AUTO_UPDATE=1"
+assert_contains "关闭自动刷新后仍使用旧索引" "$out" "已是最新版本"
+
+# 18.2 缓存上限：超过 APM_CACHE_MAX_MB 时从最旧的缓存开始清理
+cache_dir="$(state)/apm-conf/cache"
+mkdir -p "$cache_dir"
+head -c 2097152 /dev/zero > "$cache_dir/old-cache-test.deb"
+touch -d '2020-01-01 00:00:00' "$cache_dir/old-cache-test.deb"
+out="$(APM_CACHE_MAX_MB=1 run_apm install -y fake-app)"
+assert_no_file "$cache_dir/old-cache-test.deb" "超过缓存上限时清理最旧的缓存"
+assert_contains "清理旧缓存有提示" "$out" "旧缓存"
+
+# 18.3 空间预检：余量要求超过可用空间时，在写系统之前就报错
+out="$(APM_DISK_MARGIN_MB=10000000 run_apm install -y fake-addon)" || true
+assert_contains "空间不足时提前报错" "$out" "磁盘空间不足"
+assert_no_file "$(state)/fake-addon" "空间不足时不写包目录"
+assert_no_file "$(state)/apm-conf/db/fake-addon" "空间不足时不写数据库"
+assert_eq "空间预检失败后没有 staging/事务残留" "" \
+    "$(find "$(state)" -maxdepth 1 \( -name '.txn.*' -o -name '.stage.*' \) -print 2>/dev/null)"
+
+# 18.4 无引用 base 回收：有应用引用时不动；普通 autoremove 只提示；
+#      --bases 才真正回收手动安装、无人引用的 base
+run_apm install -y fake-base >/dev/null   # 已安装，显式安装会把 Auto 置回 0
+run_apm install -y fake-app >/dev/null
+out="$(run_apm autoremove --bases -y)"
+assert_file "$(state)/fake-base/files/ace-env/etc/os-release" "被应用引用的 base 不会被回收"
+
+run_apm remove -y fake-app >/dev/null
+out="$(run_apm autoremove)"
+assert_contains "普通 autoremove 提示可回收 base" "$out" "没有被任何已安装包使用"
+assert_file "$(state)/fake-base/files/ace-env/etc/os-release" "普通 autoremove 不删手动 base"
+
+out="$(run_apm autoremove --bases -y)"
+assert_contains "回收 base 时输出卸载信息" "$out" "fake-base"
+assert_no_file "$(state)/fake-base" "无引用 base 目录已删除"
+assert_no_file "$(state)/apm-conf/db/fake-base" "无引用 base 数据库记录已删除"
+
+# 18.5 /etc/apm/apm.conf：配置文件生效，环境变量优先
+mkdir -p "$ROOT/etc/apm"
+printf 'APM_CACHE_MAX_MB=7\nAPM_NO_AUTO_UPDATE=1\n' > "$ROOT/etc/apm/apm.conf"
+conf_val="$(env -u APM_CACHE_MAX_MB -u APM_NO_AUTO_UPDATE APM_ROOT="$ROOT" bash -c '
+    . "$1/src/usr/libexec/apm/apm-lib.sh"
+    printf "%s|%s" "$APM_CACHE_MAX_MB" "$APM_NO_AUTO_UPDATE"
+' _ "$REPO_ROOT")"
+assert_eq "配置文件里的运维参数生效" "7|1" "$conf_val"
+conf_val="$(env -u APM_NO_AUTO_UPDATE APM_ROOT="$ROOT" APM_CACHE_MAX_MB=9 bash -c '
+    . "$1/src/usr/libexec/apm/apm-lib.sh"
+    printf "%s|%s" "$APM_CACHE_MAX_MB" "$APM_NO_AUTO_UPDATE"
+' _ "$REPO_ROOT")"
+assert_eq "环境变量优先于配置文件" "9|1" "$conf_val"
+rm -f "$ROOT/etc/apm/apm.conf"
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

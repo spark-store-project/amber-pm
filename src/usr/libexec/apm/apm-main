@@ -94,7 +94,7 @@ Usage:
 
 高级命令:
   reinstall <包>...      重新安装软件包
-  autoremove [<包>...]   自动卸载不再需要的依赖（可同时卸载指定包）
+  autoremove [--bases] [<包>...]  自动卸载不再需要的依赖；--bases 回收无引用的 base 环境
   hold / unhold <包>...  锁定 / 解锁软件包版本
   policy <包>...         查看已安装/候选版本
   depends / rdepends <包>...  查看依赖 / 被依赖
@@ -157,7 +157,7 @@ Commands:
 
 Advanced commands:
   reinstall <pkg>...        Reinstall packages
-  autoremove [<pkg>...]     Remove no-longer-needed dependencies (optionally with extra packages)
+  autoremove [--bases] [<pkg>...]  Remove no-longer-needed dependencies; --bases reclaims unused base environments
   hold / unhold <pkg>...    Hold / unhold package versions
   policy <pkg>...           Show installed/candidate versions
   depends / rdepends <pkg>...  Show dependencies / reverse dependencies
@@ -899,7 +899,8 @@ apm_debug_info() {
     local shown=0 v
     for v in APM_ROOT APM_STATE_DIR APM_REPO_URL APM_SPARK_URL APM_KEYRING \
              APM_INSECURE APM_DEBUG APM_NO_TRIGGERS APM_DOWNLOAD_ENGINE APM_HOME_DIRS \
-             APM_LOCK_TIMEOUT; do
+             APM_LOCK_TIMEOUT APM_REPO_MAX_AGE APM_NO_AUTO_UPDATE \
+             APM_CACHE_MAX_MB APM_DISK_MARGIN_MB APM_CONFIG_FILE; do
         if [ -n "${!v:-}" ]; then
             printf '  %s=%s\n' "$v" "${!v}"
             shown=1

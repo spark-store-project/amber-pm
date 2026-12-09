@@ -51,6 +51,7 @@ sudo apm install <包>...        # 安装（也支持 ./xxx.deb）
 sudo apm remove <包>...         # 卸载
 sudo apm upgrade                # 升级所有可升级包
 sudo apm autoremove             # 清理不再需要的依赖
+sudo apm autoremove --bases     # 回收没有被任何已安装包使用的 base 环境
 apm list [--installed|--upgradable|--manual-installed|--all-versions]
 apm search <关键词>
 apm show / policy / depends / rdepends <包>
@@ -84,6 +85,22 @@ apm clean
   APM 会串行执行（后一个显示等待提示，默认一直等，可用 `APM_LOCK_TIMEOUT=<秒>`
   限制）。锁由内核持有，进程退出/被 `kill -9` 时自动释放，不会留下死锁；只读命令
   （list/search/show/run/launch 等）不拿锁。锁文件常驻，不要手动删除。
+- 运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，一行一个；只接受
+  `APM_REPO_MAX_AGE`/`APM_NO_AUTO_UPDATE`/`APM_CACHE_MAX_MB`/`APM_DISK_MARGIN_MB`/
+  `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
+  没有这个文件时行为与以前一致。例如要系统级关闭索引自动刷新：写
+  `APM_NO_AUTO_UPDATE=1` 到 `/etc/apm/apm.conf`。
+- 仓库索引超过 `APM_REPO_MAX_AGE` 秒（默认 24h）或仓库地址变化时，`apm install`/`upgrade`/
+  `download` 等会自动刷新一次；自动刷新失败会告警并沿用旧索引，离线环境可用
+  `APM_NO_AUTO_UPDATE=1` 关闭。索引写入仍是临时文件 + 原子改名。
+- 下载缓存超过 `APM_CACHE_MAX_MB`（默认 2048MB，0=不限制）时，install/upgrade/autoremove
+  结束会从最旧的 `*.deb` 开始清理；超过 1 天的 `.aria2`/`.tmp` 也会清掉。`apm clean` 仍然全清。
+- 安装前会按 staging 大小 + base 的 `ace-env.tar.xz` 解压后大小 + `APM_DISK_MARGIN_MB`
+  （默认 64MB）检查目标文件系统剩余空间，不够会在写系统前报错；`APM_DISK_CHECK=0` 可关闭。
+- 作为依赖自动安装的 base（`Auto=1`）在没人依赖时，普通 `apm autoremove` 就会回收；
+  `apm autoremove --bases` 额外回收**手动安装**（`Auto=0`）且没有被任何已安装包引用的 base
+  （同时检查 Depends/info/addons 注册和运行中的 overlay，建议先跑一次不带 `--bases`
+  的版本看列表）。
 - 包默认只能写自己的目录；addons 包写 `<base>/info_layer_addons.d/` 的登记文件是允许的。
 - 越界路径默认拒绝安装，确认可信后用 `--force-outside-paths`。
 - 数据库/索引/缓存在 `apm-conf` 下，和软件包目录分开；早期 2.0.x 的旧布局
@@ -102,6 +119,38 @@ apm clean
 - Debian 系宿主上的 `apt`/`aptss`/星火商店仍可直接安装 APM 包；
   `amber-pm-convert`/`amber-pm-addons-maker` 仍使用 base 环境里的 aptss 制作包。
 - 旧版（1.3.x）安装过的包用 `sudo apm migrate` 迁移。
+
+### 2.4 配置文件（`/etc/apm/apm.conf`）
+
+和 `apt-fast.conf` 类似，APM 自己也有一个可选的系统级配置文件
+`/etc/apm/apm.conf`，用来设置运维策略：
+
+```ini
+# 索引超过 24 小时自动刷新（秒；0=不按年龄刷新）
+APM_REPO_MAX_AGE=86400
+
+# 系统级关闭索引自动刷新（离线机器）
+APM_NO_AUTO_UPDATE=1
+
+# 下载缓存上限（MB；0=不限制）
+APM_CACHE_MAX_MB=2048
+
+# 安装空间预检额外要求的余量（MB）
+APM_DISK_MARGIN_MB=64
+
+# 0=关闭安装空间预检
+APM_DISK_CHECK=1
+
+# 写操作等待并发锁的秒数（0=一直等）
+APM_LOCK_TIMEOUT=0
+```
+
+- 格式是 `KEY=VALUE`，一行一个；`#` 开头为注释。
+- 只接受上面这些白名单键，不执行任何代码。
+- 优先级：环境变量 > `/etc/apm/apm.conf` > 内置默认值；修改后下一条命令生效。
+- 可以用 `APM_CONFIG_FILE=/path/to/apm.conf` 换配置文件；路径按 `APM_ROOT` 定位
+  （测试时是 `$APM_ROOT/etc/apm/apm.conf`）。
+- 没有这个文件时行为和以前完全一致；它不会被 `apm update` 覆盖。
 
 ## 3. 构建与转换工具
 
@@ -151,6 +200,11 @@ apm ssinstall <本地deb>    # 外部安装器合规提权入口：本地包，�
 apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安装；依赖可在线补齐
 ```
 
+- 两者都会先把 deb 复制到 `$APM_STATE_DIR/.ssinstall.*`（默认 `/var/lib/apm`，磁盘而不是
+  tmpfs；目录 0700、文件 0600），之后只对副本做 SHA256/Size 校验并安装，避免校验后原文件
+  被替换（TOCTOU）。副本在安装结束/失败时删除；被 kill -9 留下的副本由 `apm_txn_recover`
+  在下次写操作时清理。
+
 ## 6. 环境变量
 
 | 变量 | 作用 |
@@ -166,6 +220,12 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 | `APM_INSECURE=1` | 跳过仓库签名校验（不建议） |
 | `APM_NO_TRIGGERS=1` | 安装/卸载后不执行桌面集成等动作 |
 | `APM_LOCK_TIMEOUT` | 写操作等待并发锁的秒数（默认 0，表示一直等） |
+| `APM_REPO_MAX_AGE` | 索引最长多久自动刷新（秒，默认 86400；0=不自动刷新） |
+| `APM_NO_AUTO_UPDATE` | `1`=禁用索引过期自动刷新（离线环境） |
+| `APM_CACHE_MAX_MB` | 下载缓存上限（MB，默认 2048；0=不限制） |
+| `APM_DISK_MARGIN_MB` | 安装空间预检额外要求的余量（MB，默认 64） |
+| `APM_DISK_CHECK` | `0`=关闭安装空间预检 |
+| `APM_CONFIG_FILE` | 运维参数配置文件（默认 `/etc/apm/apm.conf`） |
 | `APM_DOWNLOAD_ENGINE=curl` | 强制使用 curl 下载 |
 | `APM_NO_PROGRESS=1` | 关闭下载进度条（非 TTY 会自动关闭） |
 | `IS_ACE_ENV` / `IS_APM_ENV` | 容器内标识（由 ace-run 设置） |

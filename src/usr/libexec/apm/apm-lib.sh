@@ -19,6 +19,42 @@
 
 APM_ROOT="${APM_ROOT:-/}"
 APM_ROOT="${APM_ROOT%/}"
+
+# 运维参数（索引 TTL / 自动更新 / 缓存上限 / 空间预检 / 锁等待）可以从
+# /etc/apm/apm.conf 读取：key=value，一行一个，只接受白名单键，不执行任何代码。
+# 优先级：环境变量 > 配置文件 > 内置默认值。
+APM_CONFIG_FILE="${APM_CONFIG_FILE:-${APM_ROOT}/etc/apm/apm.conf}"
+_APM_CFG_KEYS=(APM_REPO_MAX_AGE APM_NO_AUTO_UPDATE APM_CACHE_MAX_MB \
+    APM_DISK_MARGIN_MB APM_DISK_CHECK APM_LOCK_TIMEOUT)
+declare -A _APM_CFG_ENV_SET=()
+for _apm_cfg_key in "${_APM_CFG_KEYS[@]}"; do
+    [ -n "${!_apm_cfg_key+x}" ] && _APM_CFG_ENV_SET["$_apm_cfg_key"]=1
+done
+if [ -r "$APM_CONFIG_FILE" ]; then
+    while IFS= read -r _apm_cfg_line || [ -n "$_apm_cfg_line" ]; do
+        case "$_apm_cfg_line" in '' | '#'*) continue ;; esac
+        _apm_cfg_key="${_apm_cfg_line%%=*}"
+        [ "$_apm_cfg_key" != "$_apm_cfg_line" ] || continue
+        _apm_cfg_val="${_apm_cfg_line#*=}"
+        _apm_cfg_key="${_apm_cfg_key#"${_apm_cfg_key%%[![:space:]]*}"}"
+        _apm_cfg_key="${_apm_cfg_key%"${_apm_cfg_key##*[![:space:]]}"}"
+        _apm_cfg_val="${_apm_cfg_val#"${_apm_cfg_val%%[![:space:]]*}"}"
+        _apm_cfg_val="${_apm_cfg_val%"${_apm_cfg_val##*[![:space:]]}"}"
+        case " ${_APM_CFG_KEYS[*]} " in
+            *" $_apm_cfg_key "*) ;;
+            *) continue ;;
+        esac
+        case "$_apm_cfg_val" in
+            \"*\" | \'*\')
+                [ "${#_apm_cfg_val}" -ge 2 ] && _apm_cfg_val="${_apm_cfg_val:1:${#_apm_cfg_val}-2}"
+                ;;
+        esac
+        [ "${_APM_CFG_ENV_SET[$_apm_cfg_key]:-0}" = "1" ] && continue
+        export "$_apm_cfg_key=$_apm_cfg_val"
+    done < "$APM_CONFIG_FILE"
+fi
+unset _apm_cfg_key _apm_cfg_val _apm_cfg_line _APM_CFG_KEYS _APM_CFG_ENV_SET
+
 APM_STATE_DIR="${APM_STATE_DIR:-${APM_ROOT}/var/lib/apm}"
 # APM 自己的状态/缓存目录（和已安装的软件包目录分开）
 APM_CONF_DIR="${APM_CONF_DIR:-${APM_STATE_DIR}/apm-conf}"
@@ -44,6 +80,10 @@ APM_INSECURE="${APM_INSECURE:-0}"
 APM_DEBUG="${APM_DEBUG:-0}"
 APM_NO_TRIGGERS="${APM_NO_TRIGGERS:-0}"
 APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-auto}"
+# 运维策略：索引最长多久自动刷新、下载缓存上限、安装空间预检的余量
+APM_REPO_MAX_AGE="${APM_REPO_MAX_AGE:-86400}"
+APM_CACHE_MAX_MB="${APM_CACHE_MAX_MB:-2048}"
+APM_DISK_MARGIN_MB="${APM_DISK_MARGIN_MB:-64}"
 
 # aptss / apt-fast 加速参数（由 apm_aptss_conf_load 从服务端配置读取）
 APM_SPLITCON=8
@@ -1191,4 +1231,52 @@ apm_human_size() {
         while (s >= 1024 && i < 5) { s /= 1024; i++ }
         printf (i == 1 ? "%.0f %s" : "%.1f %s"), s, u[i]
     }'
+}
+
+# 按 APM_CACHE_MAX_MB 限制下载缓存（默认 2048MB；0 表示不限制），
+# 并清掉超过 1 天的 aria2 控制文件/临时文件。多删几次下载缓存只会多花流量，
+# 不会影响已安装的包。
+apm_cache_prune() {
+    local max_mb="${APM_CACHE_MAX_MB:-2048}" total=0 max_bytes removed=0 freed=0
+    local row rest size path
+    case "$max_mb" in '' | *[!0-9]*) max_mb=2048 ;; esac
+    [ -d "$APM_CACHE_DIR" ] || return 0
+
+    find "$APM_CACHE_DIR" -maxdepth 1 -type f \
+        \( -name '*.aria2' -o -name '*.tmp' -o -name '.*.tmp*' \) -mtime +1 \
+        -delete 2>/dev/null || true
+
+    [ "$max_mb" -gt 0 ] || return 0
+    max_bytes=$((max_mb * 1024 * 1024))
+    local -a rows=()
+    mapfile -t rows < <(find "$APM_CACHE_DIR" -maxdepth 1 -type f -name '*.deb' \
+        -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n)
+    [ ${#rows[@]} -gt 0 ] || return 0
+
+    for row in "${rows[@]}"; do
+        rest="${row#*$'\t'}"
+        size="${rest%%$'\t'*}"
+        case "$size" in '' | *[!0-9]*) size=0 ;; esac
+        total=$((total + size))
+    done
+    [ "$total" -le "$max_bytes" ] && return 0
+
+    # 从最旧的开始删（cache 只是下载副本，删了下次重新下载）
+    for row in "${rows[@]}"; do
+        [ "$total" -le "$max_bytes" ] && break
+        rest="${row#*$'\t'}"
+        size="${rest%%$'\t'*}"
+        path="${row##*$'\t'}"
+        case "$size" in '' | *[!0-9]*) size=0 ;; esac
+        if rm -f -- "$path" 2>/dev/null; then
+            total=$((total - size))
+            freed=$((freed + size))
+            removed=$((removed + 1))
+        fi
+    done
+    if [ "$removed" -gt 0 ]; then
+        log.info "$(printf "$(apm_t "已清理 %s 个旧缓存（释放 %s）" "Pruned %s old cached file(s) (%s freed)")" \
+            "$removed" "$(apm_human_size "$freed")")"
+    fi
+    return 0
 }

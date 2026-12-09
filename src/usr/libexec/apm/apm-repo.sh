@@ -432,7 +432,22 @@ apm_aptss_conf_apply() {
     fi
 }
 
-# 索引不存在时自动拉取一次（类似 aptss 首次使用自动 update）
+# 索引年龄（秒）；元数据缺失时退回 Packages 的 mtime。取不到返回 1。
+_apm_repo_age_seconds() {
+    local updated age
+    updated="$(awk -F= '/^updated=/{sub(/^updated=/,""); print; exit}' "$APM_REPO_META" 2>/dev/null)"
+    if [ -z "$updated" ]; then
+        updated="$(stat -c %Y "$APM_PACKAGES_FILE" 2>/dev/null)"
+    fi
+    case "$updated" in '' | *[!0-9]*) return 1 ;; esac
+    age=$(( $(date +%s) - updated ))
+    [ "$age" -ge 0 ] || age=0
+    printf '%s\n' "$age"
+}
+
+# 索引不存在时自动拉取一次（类似 aptss 首次使用自动 update）；
+# 索引超过 APM_REPO_MAX_AGE 秒（默认 24h）或仓库地址变化时也自动刷新。
+# 自动刷新失败不会挡住安装：沿用旧索引并告警，避免离线环境被网络问题卡死。
 apm_repo_ensure() {
     apm_aptss_conf_apply
     if [ -e "$APM_PACKAGES_FILE" ] && [ ! -r "$APM_PACKAGES_FILE" ]; then
@@ -442,7 +457,35 @@ apm_repo_ensure() {
     if [ ! -s "$APM_PACKAGES_FILE" ]; then
         log.info "$(apm_tk repo.fetching "本地没有仓库索引，正在获取..." "No local repository index; fetching...")"
         apm_repo_update
+        return $?
     fi
+
+    local max_age="${APM_REPO_MAX_AGE:-86400}" age stale=0 repo_now repo_old
+    case "$max_age" in '' | *[!0-9]*) max_age=86400 ;; esac
+    if [ "$max_age" -gt 0 ]; then
+        age="$(_apm_repo_age_seconds)" || age=""
+        if [ -z "$age" ] || [ "$age" -gt "$max_age" ]; then
+            stale=1
+        fi
+    fi
+    # 仓库地址（服务端列表/本地 aptss 配置）变化时即使索引“新鲜”也要刷新
+    repo_now="$(apm_repo_url 2>/dev/null || true)"
+    repo_old="$(awk -F= '/^url=/{sub(/^url=/,""); print; exit}' "$APM_REPO_META" 2>/dev/null)"
+    if [ -n "$repo_now" ] && [ -n "$repo_old" ] && [ "$repo_now" != "$repo_old" ]; then
+        stale=1
+    fi
+
+    if [ "$stale" = "1" ]; then
+        if [ "${APM_NO_AUTO_UPDATE:-0}" = "1" ]; then
+            log.warn "$(apm_t "仓库索引已过期（或仓库地址已变化），APM_NO_AUTO_UPDATE=1，继续使用旧索引" "Repository index is stale (or the repository URL changed); APM_NO_AUTO_UPDATE=1, using the existing index")"
+            return 0
+        fi
+        log.info "$(apm_t "仓库索引已过期（或仓库地址已变化），正在自动刷新..." "Repository index is stale (or the repository URL changed); refreshing automatically...")"
+        if ! ( apm_repo_update ); then
+            log.warn "$(apm_t "自动刷新索引失败，继续使用旧索引（可手动 sudo apm update 重试）" "Automatic index refresh failed; using the existing index (retry with sudo apm update)")"
+        fi
+    fi
+    return 0
 }
 
 apm_repo_has_pkg() {

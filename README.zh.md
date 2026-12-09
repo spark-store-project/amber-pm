@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.1.0~beta1
+APM - Amber Package Manager 2.1.0~beta2
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -89,6 +89,31 @@ Usage:
   其余选项（`DOWNLOADBEFORE`、`DLLIST`、`DLDIR`、`APTCACHE`、颜色等）不生效；
   非法数字会被忽略并告警。
   这些配置在 `apm install` / `upgrade` / `download` 时也会应用，不只是 `apm update`。
+
+#### 配置文件（`/etc/apm/apm.conf`）
+
+和 `apt-fast.conf` 类似，APM 的运维策略也可以写在 `/etc/apm/apm.conf`：
+
+```ini
+# 索引超过 24 小时自动刷新（秒；0=不按年龄刷新）
+APM_REPO_MAX_AGE=86400
+# 系统级关闭索引自动刷新（离线机器）
+APM_NO_AUTO_UPDATE=1
+# 下载缓存上限（MB；0=不限制）
+APM_CACHE_MAX_MB=2048
+# 安装空间预检余量（MB）
+APM_DISK_MARGIN_MB=64
+# 0=关闭安装空间预检
+APM_DISK_CHECK=1
+# 写操作等待并发锁的秒数（0=一直等）
+APM_LOCK_TIMEOUT=0
+```
+
+- `KEY=VALUE` 格式，一行一个，`#` 开头为注释；只接受上述白名单键，不执行代码。
+- 优先级：环境变量 > `/etc/apm/apm.conf` > 内置默认值。
+- `APM_CONFIG_FILE=/path/to/apm.conf` 可以换路径；没有这个文件时行为不变。
+- 文件不会被 `apm update` 覆盖，修改后下一条命令生效。
+
 - 支持 `--force-outside-paths`：软件包默认只允许写入自己的目录；如果要写入其它位置，
   需要显式确认（高风险）。
 - `apm install` / `apm remove` 都会先显示将要安装/卸载的包（含依赖、版本），
@@ -96,6 +121,19 @@ Usage:
 - 确认后先把整批 deb 全部下载并校验完，再按依赖顺序逐个安装；任何一个包
   下载失败都不会进入安装阶段（不会出现装了一半的中间状态）。安装每个包时
   会依次提示“校验包内容（路径检查）”“解包”“安装”，大包解包期间不再无输出。
+- 上面这些运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，白名单、
+  不执行代码；环境变量优先），例如 `APM_NO_AUTO_UPDATE=1` 可系统级关闭索引自动刷新。
+- 仓库索引超过 24 小时（`APM_REPO_MAX_AGE` 可调，0 关闭）或仓库地址变化时，
+  `install`/`upgrade` 会自动刷新一次索引；刷新失败沿用旧索引，离线环境可设
+  `APM_NO_AUTO_UPDATE=1`。下载缓存默认上限 2GB（`APM_CACHE_MAX_MB`），
+  安装/升级/autoremove 结束后自动从最旧的缓存开始清理；安装前还会检查磁盘空间
+  （`APM_DISK_MARGIN_MB`，`APM_DISK_CHECK=0` 关闭）。
+- 作为依赖自动安装的 base 在没人依赖时，普通 `apm autoremove` 就会回收；
+  `apm autoremove --bases` 额外回收手动安装（Auto=0）且没有被任何已安装包引用的
+  base（检查 Depends、应用 info、addons 注册和运行中的 overlay）。
+- `apm ssinstall`/`apm ssaudit` 会先把 deb 复制到 `/var/lib/apm/.ssinstall.*`
+  （root 0700/0600，磁盘而不是 tmpfs），校验和安装都只使用副本，避免校验后原文件
+  被替换；副本结束即删，强杀残留由下次写操作清理。
 - 写操作（安装/卸载/升级/`update`/`autoremove`/`hold` 等）有一把排他锁
   （`/var/lib/apm/.lock`，`flock`）：两个 APM 同时运行会串行执行，后一个显示等待
   提示；锁在进程退出（含 `kill -9`）时自动释放，不会留下死锁；`APM_LOCK_TIMEOUT=<秒>`

@@ -61,6 +61,38 @@ apm_ss_verify_deb() { # deb 路径
     return 0
 }
 
+# 把本地 deb 复制到 root 专属目录，后续校验/安装都只用这个副本。
+# 放在 $APM_STATE_DIR（默认 /var/lib/apm，磁盘而不是 tmpfs）下：
+#   * 目录 0700、文件 0600，普通用户无法在校验后替换副本内容（TOCTOU）；
+#   * 副本目录由调用方在安装结束/失败时删除；被 kill -9 留下的
+#     .ssinstall.* 会由 apm_txn_recover 清理。
+_apm_ss_stage_deb() { # 源 deb -> 输出副本路径
+    local src="$1" dir dest
+    [ -f "$src" ] || return 1
+    mkdir -p -- "$APM_STATE_DIR" 2>/dev/null || return 1
+    dir="$(mktemp -d "$APM_STATE_DIR/.ssinstall.XXXXXX" 2>/dev/null)" || return 1
+    if ! chmod 0700 "$dir" 2>/dev/null; then
+        rm -rf -- "$dir"
+        return 1
+    fi
+    dest="$dir/$(basename -- "$src")"
+    # reflink 在不支持的文件系统上会自动退化为普通复制
+    if ! cp --reflink=auto -- "$src" "$dest" 2>/dev/null; then
+        if ! cp -f -- "$src" "$dest" 2>/dev/null; then
+            rm -rf -- "$dir"
+            return 1
+        fi
+    fi
+    chmod 0600 "$dest" 2>/dev/null || true
+    printf '%s\n' "$dest"
+}
+
+# 删除某个副本目录
+_apm_ss_discard_staged() { # 副本路径
+    [ -n "${1:-}" ] || return 0
+    rm -rf -- "$(dirname -- "$1")" 2>/dev/null || true
+}
+
 # 校验本地 deb；失败时先刷新一次仓库索引，再确认一次
 # 输出最终校验结果（ok ... / fail ...），返回值 0 表示通过
 _apm_ss_verify_with_refresh() { # deb
@@ -82,21 +114,28 @@ _apm_ss_verify_with_refresh() { # deb
     return 0
 }
 
-# 安装一个已通过/绕过校验的本地 deb（依赖可在线补齐）
+# 安装一个已通过/绕过校验的本地 deb 副本（依赖可在线补齐）。
+# deb 必须是 _apm_ss_stage_deb 生成的副本，安装结束后连同目录一起删除。
 _apm_ss_install_local_deb() { # deb [force_outside]
     local deb="$1" force_outside="${2:-0}"
-    local pkg deps mode
+    local pkg deps mode rc=0
     pkg="$(apm_deb_control_field "$deb" Package)"
     deps="$(apm_deb_control_field "$deb" Depends)"
-    [ -n "$pkg" ] || {
+    if [ -z "$pkg" ]; then
         log.error "$(apm_t "无法读取包名: $deb" "Cannot read package name: $deb")"
+        _apm_ss_discard_staged "$deb"
         return 1
-    }
+    fi
     # 依赖允许从仓库补齐；这是本地安装与普通 install 的唯一共同点
-    apm_install_dep_string "$deps" 1 || return 1
-    mode="install"
-    apm_db_installed "$pkg" && mode="upgrade"
-    apm_install_deb "$deb" "$pkg" 0 "$mode" "$force_outside"
+    apm_install_dep_string "$deps" 1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        mode="install"
+        apm_db_installed "$pkg" && mode="upgrade"
+        apm_install_deb "$deb" "$pkg" 0 "$mode" "$force_outside"
+        rc=$?
+    fi
+    _apm_ss_discard_staged "$deb"
+    return "$rc"
 }
 
 # ssaudit：本地安装本地包；校验失败只警告，继续安装
@@ -125,12 +164,17 @@ apm_cmd_ssaudit() {
             log.error "$(apm_t "ssaudit 只支持本地 .deb，不接受在线包名: $t" "ssaudit only supports a local .deb, not an online package name: $t")"
             return 1
         fi
-        if result="$(_apm_ss_verify_with_refresh "$t")"; then
+        local staged=""
+        staged="$(_apm_ss_stage_deb "$t")" || {
+            log.error "$(apm_t "无法把 $t 复制到 root 专属目录" "Cannot copy $t into the root-only directory")"
+            return 1
+        }
+        if result="$(_apm_ss_verify_with_refresh "$staged")"; then
             log.info "已按星火仓库校验 $(basename "$t")（${result#ok }）"
         else
             log.warn "$(apm_t "校验失败，继续安装: ${result#fail }" "Verification failed; installing anyway: ${result#fail }")"
         fi
-        _apm_ss_install_local_deb "$t" "$force_outside" || return 1
+        _apm_ss_install_local_deb "$staged" "$force_outside" || return 1
     done
     apm_run_triggers
     return 0
@@ -162,14 +206,20 @@ apm_cmd_ssinstall() {
             log.error "$(apm_t "ssinstall 只支持本地 .deb，不接受在线包名: $t" "ssinstall only supports a local .deb, not an online package name: $t")"
             return 1
         fi
-        if result="$(_apm_ss_verify_with_refresh "$t")"; then
+        local staged=""
+        staged="$(_apm_ss_stage_deb "$t")" || {
+            log.error "$(apm_t "无法把 $t 复制到 root 专属目录" "Cannot copy $t into the root-only directory")"
+            return 1
+        }
+        if result="$(_apm_ss_verify_with_refresh "$staged")"; then
             log.info "已按星火仓库校验 $(basename "$t")（${result#ok }）"
         else
             log.error "$(apm_t "校验失败，已拒绝安装: ${result#fail }" "Verification failed; installation refused: ${result#fail }")"
             log.error "$(apm_t "ssaudit 可在校验失败时继续安装（仅限本地）" "ssaudit can install despite verification failure (local only)")"
+            _apm_ss_discard_staged "$staged"
             return 1
         fi
-        _apm_ss_install_local_deb "$t" "$force_outside" || return 1
+        _apm_ss_install_local_deb "$staged" "$force_outside" || return 1
     done
     apm_run_triggers
     return 0

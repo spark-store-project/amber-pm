@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.1.0~beta1
+APM - Amber Package Manager 2.1.0~beta2
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -110,6 +110,34 @@ Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, downloa
   Everything else (`DOWNLOADBEFORE`, `DLLIST`, `DLDIR`, `APTCACHE`, colors, ...)
   is ignored. Invalid numbers are ignored with a warning. These settings
   apply to `apm install` / `upgrade` / `download` too, not only `apm update`.
+
+#### Configuration file (`/etc/apm/apm.conf`)
+
+Like `apt-fast.conf`, APM's operational policy can be set system-wide in
+`/etc/apm/apm.conf`:
+
+```ini
+# refresh the index when it is older than 24h (seconds; 0 = no age-based refresh)
+APM_REPO_MAX_AGE=86400
+# disable automatic index refresh system-wide (offline machines)
+APM_NO_AUTO_UPDATE=1
+# download cache cap (MB; 0 = unlimited)
+APM_CACHE_MAX_MB=2048
+# extra free space required by the install pre-check (MB)
+APM_DISK_MARGIN_MB=64
+# 0 = disable the install space pre-check
+APM_DISK_CHECK=1
+# seconds to wait for the concurrency lock (0 = wait forever)
+APM_LOCK_TIMEOUT=0
+```
+
+- `KEY=VALUE`, one per line, `#` starts a comment; only the keys above are
+  accepted and no code is executed.
+- Precedence: environment variable > `/etc/apm/apm.conf` > built-in default.
+- `APM_CONFIG_FILE=/path/to/apm.conf` overrides the path; without the file the
+  behaviour is unchanged.
+- The file is never overwritten by `apm update`; changes apply to the next command.
+
 - `--force-outside-paths` allows a package to write outside its own directory.
   This is refused by default and is high risk.
 - `apm install` and `apm remove` show the packages (including dependencies and
@@ -119,6 +147,26 @@ Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, downloa
   then installed in dependency order; a failed download aborts before anything
   is installed (no half-installed state). Each package is reported as
   "verifying contents (path check)", "unpacking", and "installing".
+- These tuning knobs can be set in `/etc/apm/apm.conf` (`KEY=VALUE`, whitelisted
+  keys, no code execution; environment variables win), e.g.
+  `APM_NO_AUTO_UPDATE=1` disables index auto-refresh system-wide.
+- The repository index is refreshed automatically when it is older than
+  `APM_REPO_MAX_AGE` (default 24h; 0 disables) or when the repository URL
+  changes; a failed refresh falls back to the existing index, and
+  `APM_NO_AUTO_UPDATE=1` disables it for offline use. Downloaded debs are capped
+  at `APM_CACHE_MAX_MB` (default 2048MB, 0 = unlimited) and the oldest entries
+  are pruned after install/upgrade/autoremove. Installations pre-check free
+  space (`APM_DISK_MARGIN_MB`, `APM_DISK_CHECK=0` to disable) before writing.
+- Bases installed automatically as dependencies are reclaimed by plain
+  `apm autoremove` once nothing needs them. `apm autoremove --bases` additionally
+  reclaims manually installed (Auto=0) bases that no installed package
+  references (checks Depends, app `info`, addon registrations and running
+  overlays).
+- `apm ssinstall`/`apm ssaudit` copy the deb into `/var/lib/apm/.ssinstall.*`
+  (root-only 0700/0600, on disk rather than tmpfs) and verify/install only that
+  copy, so replacing the original after verification cannot change what gets
+  installed; the copy is removed afterwards and stale copies are cleaned by the
+  next write operation.
 - Write operations (install/remove/upgrade/update/autoremove/hold/...) take an
   exclusive `flock` on `/var/lib/apm/.lock`, so two concurrent APM processes run
   one after another (the second shows a waiting message; it waits indefinitely by

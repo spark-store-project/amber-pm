@@ -660,6 +660,11 @@ apm_txn_recover() {
         [ -e "$d" ] || continue
         rm -rf -- "$d" 2>/dev/null || true
     done
+    # ssinstall/ssaudit 复制 deb 的 root-only 目录（进程被强杀时留下的）
+    for d in "$APM_STATE_DIR"/.ssinstall.*; do
+        [ -e "$d" ] || continue
+        rm -rf -- "$d" 2>/dev/null || true
+    done
     return 0
 }
 
@@ -765,6 +770,66 @@ _apm_remove_obsolete_files() { # 包名 新文件清单
 }
 
 # ---------------------------------------------------------------------------
+# 安装空间预检
+#
+# 解包后 staging 和最终包目录会同时存在；base 包还要额外算出 rootfs 解压后
+# 的大小（从 ace-env.tar.xz 的 xz 索引读，不用真的解压）。提前检查目标文件
+# 系统剩余空间，避免装到一半 ENOSPC（回滚能兜底，但提前报错更清楚）。
+# ---------------------------------------------------------------------------
+_apm_free_bytes() { # 目录 -> 该文件系统可用字节
+    stat -f -c '%a %S' -- "$1" 2>/dev/null | awk '{ printf "%.0f\n", $1 * $2 }'
+}
+
+_apm_path_bytes() { # 文件/目录 -> apparent 大小（字节）
+    local out
+    out="$(du -sb -- "$1" 2>/dev/null | cut -f1)"
+    case "$out" in '' | *[!0-9]*) out="$(du -sk -- "$1" 2>/dev/null | awk '{ print $1 * 1024 }')" ;; esac
+    case "$out" in '' | *[!0-9]*) out=0 ;; esac
+    printf '%s\n' "$out"
+}
+
+_apm_xz_uncompressed() { # tar.xz -> 解压后 tar 大小
+    xz --robot --list "$1" 2>/dev/null | awk -F'\t' '$1=="totals"{ print $5; exit }'
+}
+
+_apm_check_install_space() { # staging 包名 is_base
+    [ "${APM_DISK_CHECK:-1}" = "0" ] && return 0
+    local staging="$1" pkg="$2" isbase="$3"
+    local need margin_mb avail avail_min="" dir root_dir tarxz usz
+    need="$(_apm_path_bytes "$staging")"
+    case "$need" in '' | *[!0-9]*) need=0 ;; esac
+    if [ "$isbase" = "1" ]; then
+        tarxz="$staging/var/lib/apm/$pkg/files/ace-env.tar.xz"
+        if [ -f "$tarxz" ]; then
+            usz="$(_apm_xz_uncompressed "$tarxz")"
+            case "$usz" in '' | *[!0-9]*) usz=0 ;; esac
+            need=$((need + usz))
+        fi
+    fi
+    margin_mb="${APM_DISK_MARGIN_MB:-64}"
+    case "$margin_mb" in '' | *[!0-9]*) margin_mb=64 ;; esac
+    need=$((need + margin_mb * 1024 * 1024))
+
+    local -a check_dirs=("$APM_STATE_DIR")
+    root_dir="$(dirname -- "$(apm_pkg_root "$pkg")")"
+    [ -d "$root_dir" ] && check_dirs+=("$root_dir")
+    for dir in "${check_dirs[@]}"; do
+        avail="$(_apm_free_bytes "$dir")" || continue
+        case "$avail" in '' | *[!0-9]*) continue ;; esac
+        if [ -z "$avail_min" ] || [ "$avail" -lt "$avail_min" ]; then
+            avail_min="$avail"
+        fi
+    done
+    if [ -n "$avail_min" ] && [ "$avail_min" -lt "$need" ]; then
+        log.error "$(printf "$(apm_t "磁盘空间不足：安装 %s 预计需要 %s，当前只剩 %s；可用 apm clean 清理缓存后重试" "Not enough disk space: %s needs about %s but only %s is available; run apm clean and retry")" \
+            "$pkg" "$(apm_human_size "$need")" "$(apm_human_size "$avail_min")")"
+        return 1
+    fi
+    log.debug "空间预检通过：$pkg 需要约 $(apm_human_size "$need")，可用 $(apm_human_size "${avail_min:-0}")"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # 安装一个 deb
 # ---------------------------------------------------------------------------
 # 参数：deb 包名 [auto] [mode] [force_outside]
@@ -823,16 +888,20 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     local version="$6" arch="$7" depends="$8" isize="$9"
     local staging="" listfile="" violations is_base=0 old_version=""
     local pkgdir dbdir sha=""
+    # EXIT trap 执行时函数的 local 变量已经失效，staging 路径必须放在全局变量里，
+    # 否则事务开始前就失败（路径检查/空间预检）时 staging 删不掉。
+    _APM_STAGING=""
+    _APM_STAGING_LIST=""
 
     # staging 和事务都挂在 EXIT 上清理：解包到一半 Ctrl+C/失败也不会留下
     # 临时目录或写了一半的文件。
     _apm_install_exit_cleanup() {
         _apm_txn_rollback
-        if [ -n "$staging" ]; then
-            rm -rf -- "$staging" "$staging.list" 2>/dev/null || true
+        if [ -n "${_APM_STAGING:-}" ]; then
+            rm -rf -- "$_APM_STAGING" "$_APM_STAGING.list" 2>/dev/null || true
         fi
-        if [ -n "$listfile" ]; then
-            rm -f -- "$listfile" 2>/dev/null || true
+        if [ -n "${_APM_STAGING_LIST:-}" ]; then
+            rm -f -- "$_APM_STAGING_LIST" 2>/dev/null || true
         fi
     }
     trap '_apm_install_exit_cleanup' EXIT
@@ -843,7 +912,9 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
         log.error "$(apm_t "无法创建临时目录" "Unable to create temporary directory")"
         return 1
     }
+    _APM_STAGING="$staging"
     listfile="${staging}.list"
+    _APM_STAGING_LIST="$listfile"
     violations="$(apm_deb_stage_payload "$deb" "$pkg" "$staging" "$listfile")" || {
         log.error "$(apm_t "$pkg: deb 解包失败" "$pkg: failed to unpack deb")"
         return 1
@@ -869,6 +940,9 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     if apm_db_installed "$pkg"; then
         old_version="$(apm_db_version "$pkg")"
     fi
+
+    # 空间预检放在事务之前：不够就直接报错，不写系统
+    _apm_check_install_space "$staging" "$pkg" "$is_base" || return 1
 
     # 从这里开始事务：下面任何一步失败，EXIT trap 都会把系统恢复原样。
     _apm_txn_begin "$pkg" "$staging" "$listfile" || return 1
@@ -1567,6 +1641,7 @@ apm_cmd_install() {
 
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
+    apm_cache_prune
     return 0
 }
 
@@ -1856,6 +1931,75 @@ apm_cmd_remove() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# 无引用 base 回收
+#
+# base 包（files/ace-env）通常只有 app 在用；app 都卸掉之后 base rootfs 会
+# 一直占着磁盘（几 GB），且手动安装的 base（Auto=0）不会被 autoremove 删除。
+# 这里提供“无引用”检测：没有被任何已安装包的 Depends/info 引用、没有已安装
+# addons 注册在它里面、也没有正在运行的 overlay 使用时，才算可回收。
+# 普通 `apm autoremove` 只提示；显式 `autoremove --bases` 才删除。
+# ---------------------------------------------------------------------------
+_apm_base_in_use() { # 包名
+    command -v mount >/dev/null 2>&1 || return 1
+    mount 2>/dev/null | grep -Fq -- "$APM_STATE_DIR/$1/files/ace-env"
+}
+
+apm_base_unused() {
+    local d b p f name used
+    [ -d "$APM_STATE_DIR" ] || return 0
+    for d in "$APM_STATE_DIR"/*/files/ace-env; do
+        [ -d "$d" ] || continue
+        b="${d%/files/ace-env}"
+        b="${b##*/}"
+        apm_db_installed "$b" || continue
+        [ "$(apm_db_held "$b")" = "1" ] && continue
+
+        # 1. 有包依赖它（Depends 闭包）
+        if [ -n "$(apm_installed_rdepends "$b" 2>/dev/null)" ]; then
+            continue
+        fi
+        # 2. 有应用的 info 里引用了它（运行时的 base 层）
+        used=0
+        for p in $(apm_db_list); do
+            [ "$p" = "$b" ] && continue
+            if [ -f "$APM_STATE_DIR/$p/info" ] &&
+               grep -Fxq -- "$b" "$APM_STATE_DIR/$p/info" 2>/dev/null; then
+                used=1
+                break
+            fi
+        done
+        [ "$used" = "1" ] && continue
+        # 3. 有已安装的 addons 注册在它里面
+        if [ -d "$APM_STATE_DIR/$b/info_layer_addons.d" ]; then
+            for f in "$APM_STATE_DIR/$b/info_layer_addons.d"/*; do
+                [ -e "$f" ] || continue
+                name="${f##*/}"
+                name="${name#*-}"
+                if apm_db_installed "$name"; then
+                    used=1
+                    break
+                fi
+            done
+        fi
+        [ "$used" = "1" ] && continue
+        if [ -f "$APM_STATE_DIR/$b/info_layer_addons" ]; then
+            while IFS= read -r name; do
+                [ -n "$name" ] || continue
+                if apm_db_installed "$name"; then
+                    used=1
+                    break
+                fi
+            done < "$APM_STATE_DIR/$b/info_layer_addons"
+        fi
+        [ "$used" = "1" ] && continue
+        # 4. 有正在运行的 app 通过 overlay 使用它
+        _apm_base_in_use "$b" && continue
+
+        printf '%s\n' "$b"
+    done
+}
+
 # 计算可自动卸载的包（auto 且不是任何手动包的依赖）
 apm_autoremove_plan() {
     local -A keep=()
@@ -1882,11 +2026,12 @@ apm_autoremove_plan() {
 }
 
 apm_cmd_autoremove() {
-    local force=0
+    local force=0 bases=0 assume_yes=0
     local -a packages=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            -y | --yes) ;;
+            -y | --yes) assume_yes=1 ;;
+            --bases) bases=1 ;;
             --force) force=1 ;;
             -*) die "$(apm_t "未知选项: $1" "Unknown option: $1")" ;;
             *) packages+=("$1") ;;
@@ -1923,8 +2068,50 @@ apm_cmd_autoremove() {
         [ "$progress" = "1" ] || break
     done
 
+    if [ "$bases" = "1" ]; then
+        local -a base_plan=()
+        mapfile -t base_plan < <(apm_base_unused)
+        if [ ${#base_plan[@]} -eq 0 ]; then
+            log.info "$(apm_t "没有可回收的 base 环境" "No unused base environments to reclaim")"
+        else
+            {
+                printf '%s\n' "$(apm_t "以下 base 环境没有被任何已安装包使用，将会被回收：" "The following base environments are not used by any installed package and will be removed:")"
+                for p in "${base_plan[@]}"; do
+                    printf '  %s (%s)\n' "$p" "$(apm_db_disk_usage "$p")"
+                done
+            } >&2
+            if [ "$assume_yes" != "1" ]; then
+                printf '%s' "$(apm_t "是否继续？[Y/n] " "Do you want to continue? [Y/n] ")" >&2
+                local answer=""
+                if ! IFS= read -r answer; then
+                    printf '\n' >&2
+                    log.info "$(apm_t "已取消。" "Aborted.")"
+                    return 1
+                fi
+                case "$answer" in
+                    "" | y | Y | yes | YES | Yes) ;;
+                    *)
+                        log.info "$(apm_t "已取消。" "Aborted.")"
+                        return 1
+                        ;;
+                esac
+            fi
+            for p in "${base_plan[@]}"; do
+                apm_remove_pkg "$p" "$force" || any_failed=1
+            done
+        fi
+    else
+        local unused_bases=""
+        unused_bases="$(apm_base_unused)"
+        if [ -n "$unused_bases" ]; then
+            log.info "$(apm_t "以下 base 环境没有被任何已安装包使用（可用 sudo apm autoremove --bases 回收）：" "The following base environments are not used by any installed package (run sudo apm autoremove --bases to reclaim):")"
+            printf '%s\n' "$unused_bases" | sed 's/^/    /' >&2
+        fi
+    fi
+
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
+    apm_cache_prune
     return 0
 }
 
@@ -2014,6 +2201,7 @@ apm_cmd_upgrade() {
     done
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
+    apm_cache_prune
     return 0
 }
 
