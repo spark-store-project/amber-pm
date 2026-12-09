@@ -88,6 +88,7 @@ apm_cmd_migrate() {
         shift
     done
     apm_require_root
+    apm_lock || return 1
     apm_state_init
 
     local oldenv="$APM_STATE_DIR/apm/files/ace-env"

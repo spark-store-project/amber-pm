@@ -308,6 +308,77 @@ apm_state_writable() {
     [ -d "$APM_STATE_DIR" ] && [ -w "$APM_STATE_DIR" ]
 }
 
+# ---------------------------------------------------------------------------
+# 并发锁
+#
+# 写操作（install/remove/upgrade/update/autoremove/hold/clean/ssinstall/
+# ssaudit/migrate）会同时改包目录、数据库、索引和安装事务目录；两个 APM
+# 同时跑会互相破坏（例如一边的回滚删掉另一边刚写入的文件）。这里用
+# flock(2) 对 $APM_STATE_DIR/.lock 加排他锁：
+#   * 锁由内核持有，进程退出（包括 kill -9 / 断电）时自动释放，不会留下死锁；
+#   * 拿不到锁时默认一直等（带提示）；APM_LOCK_TIMEOUT=<秒> 可限制等待时间；
+#   * 只读命令（list/search/show/run/launch 等）不拿锁，不会因为后台安装卡住；
+#   * 锁文件常驻、不要删除：删除正在被 flock 的文件会让新进程建出第二把锁。
+# 子进程会继承锁 fd，这是有意的：整个安装过程（含 ace-init）都在同一把锁里。
+# ---------------------------------------------------------------------------
+APM_LOCK_HELD=0
+APM_LOCK_FD=""
+
+apm_lock() {
+    [ "${APM_LOCK_HELD:-0}" = "1" ] && return 0
+    if ! command -v flock >/dev/null 2>&1; then
+        log.debug "flock 不可用，跳过并发锁"
+        return 0
+    fi
+    mkdir -p -- "$APM_STATE_DIR" 2>/dev/null || return 0
+    local lockfile="$APM_STATE_DIR/.lock" timeout holder fd=""
+    # 用动态 fd（bash 会分配 10 以上），避免和调用方的 9 等 fd 撞车；
+    # 注意 2>/dev/null 只能加在命令组上，写成 `exec 9>>f 2>/dev/null` 会把
+    # 整个 shell 的 stderr 永久重定向到 /dev/null。
+    if ! { exec {fd}>>"$lockfile"; } 2>/dev/null; then
+        log.warn "$(apm_t "无法打开并发锁文件，跳过并发保护" "Cannot open the concurrency lock file; skipping concurrency protection")"
+        return 0
+    fi
+    chmod 0644 "$lockfile" 2>/dev/null || true
+
+    if ! flock -n "$fd"; then
+        timeout="${APM_LOCK_TIMEOUT:-0}"
+        case "$timeout" in '' | *[!0-9]*) timeout=0 ;; esac
+        holder="$(head -n 1 "$lockfile" 2>/dev/null)"
+        log.info "$(printf "$(apm_t "另一个 APM 操作正在进行（PID %s），等待锁..." "Another APM operation is running (PID %s); waiting for the lock...")" "${holder:-?}")"
+        if [ "$timeout" -gt 0 ]; then
+            if ! flock -w "$timeout" "$fd"; then
+                log.error "$(printf "$(apm_t "等待 APM 并发锁超时（%s 秒），请稍后重试" "Timed out waiting for the APM concurrency lock (%s s); try again later")" "$timeout")"
+                eval "exec ${fd}>&-" 2>/dev/null || true
+                return 1
+            fi
+        elif ! flock "$fd"; then
+            log.error "$(apm_t "获取 APM 并发锁失败" "Failed to acquire the APM concurrency lock")"
+            eval "exec ${fd}>&-" 2>/dev/null || true
+            return 1
+        fi
+    fi
+
+    APM_LOCK_HELD=1
+    APM_LOCK_FD="$fd"
+    # 把持锁进程的 PID 写在锁文件里，等待方可以显示是谁占着锁
+    printf '%s\n' "$$" > "$lockfile" 2>/dev/null || true
+    log.debug "已获取 APM 并发锁（PID $$，fd $fd）"
+    return 0
+}
+
+# 显式释放（一般不需要：进程退出时内核会自动释放）
+apm_unlock() {
+    [ "${APM_LOCK_HELD:-0}" = "1" ] || return 0
+    local fd="${APM_LOCK_FD:-}"
+    APM_LOCK_HELD=0
+    APM_LOCK_FD=""
+    [ -n "$fd" ] || return 0
+    flock -u "$fd" 2>/dev/null || true
+    eval "exec ${fd}>&-" 2>/dev/null || true
+    return 0
+}
+
 # 旧版 amber-pm-convert 会把 desktop 的 Icon= 写成
 # /var/lib/apm/apm/files/ace-env/var/lib/apm/<pkg>/files/core/...
 # APM 2.0 的包实际在 /var/lib/apm/<pkg>/，这里为仍有旧 Icon 引用的包

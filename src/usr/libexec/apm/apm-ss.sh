@@ -114,7 +114,9 @@ apm_cmd_ssaudit() {
     [ ${#targets[@]} -gt 0 ] || die "$(apm_t "用法: apm ssaudit <本地deb路径>" "Usage: apm ssaudit <local deb path>")"
 
     apm_require_root
+    apm_lock || return 1
     apm_state_init
+    apm_txn_recover
     apm_repo_ensure
 
     local t result
@@ -149,7 +151,9 @@ apm_cmd_ssinstall() {
     [ ${#targets[@]} -gt 0 ] || die "$(apm_t "用法: apm ssinstall <本地deb路径>" "Usage: apm ssinstall <local deb path>")"
 
     apm_require_root
+    apm_lock || return 1
     apm_state_init
+    apm_txn_recover
     apm_repo_ensure
 
     local t result

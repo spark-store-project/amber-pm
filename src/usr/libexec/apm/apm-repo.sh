@@ -265,8 +265,10 @@ _apm_decompress_index() { # 索引名 输入 输出
 }
 
 apm_repo_update() {
-    apm_state_init
     apm_require_root
+    # 更新索引也要拿锁：否则安装进程可能正在读/写索引和缓存
+    apm_lock || return 1
+    apm_state_init
 
     local refresh="${1:-}"
     printf '\n%s\n\n' "$(apm_t "正在更新 APM 仓库索引..." "Updating APM repository index...")" >&2

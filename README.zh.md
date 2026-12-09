@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.0.10
+APM - Amber Package Manager 2.1.0~beta1
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -96,6 +96,15 @@ Usage:
 - 确认后先把整批 deb 全部下载并校验完，再按依赖顺序逐个安装；任何一个包
   下载失败都不会进入安装阶段（不会出现装了一半的中间状态）。安装每个包时
   会依次提示“校验包内容（路径检查）”“解包”“安装”，大包解包期间不再无输出。
+- 写操作（安装/卸载/升级/`update`/`autoremove`/`hold` 等）有一把排他锁
+  （`/var/lib/apm/.lock`，`flock`）：两个 APM 同时运行会串行执行，后一个显示等待
+  提示；锁在进程退出（含 `kill -9`）时自动释放，不会留下死锁；`APM_LOCK_TIMEOUT=<秒>`
+  可限制等待时间。只读命令（`list`/`search`/`show`/`run`/`launch` 等）不拿锁。
+- 单个包的安装是带回滚的事务：解包、写入文件、base 初始化、写数据库任何一步失败，
+  或用户 Ctrl+C，都会把已写入的文件删掉、把被覆盖/清理的旧文件恢复，并清掉临时
+  目录；不会留下“数据库里没有记录、`apm remove` 又删不掉”的残留。升级失败会回到
+  旧版本。被 `kill -9` / 断电打断的事务会在下次 `install`/`upgrade`/`remove`/`clean`
+  时自动回滚。数据库里没有记录但目录还在的残留，也可以直接 `sudo apm remove <包>`。
 - `install` / `remove` / `upgrade` / `hold` / `unhold` / `show` / `policy` /
   `depends` / `rdepends` / `download` 等命令的包名支持 `*`、`?`、`[]` 通配符，
   会按仓库索引和已安装数据库展开，例如 `sudo apm remove 'amber-*'`。

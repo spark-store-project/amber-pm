@@ -71,9 +71,21 @@ apm clean
 ```
 
 - `apm install` 先列出新装/升级/重装计划再询问 y/n（`-y` 跳过）；卸载同理。
+- 安装是带回滚的事务（`$APM_STATE_DIR/.txn.*`）：解包、写文件、base 初始化、
+  写数据库任何一步失败或 Ctrl+C，都会删除本次新建的文件、恢复被覆盖/被清理的
+  旧文件（升级失败回到旧版本）并清掉 staging；不会留下数据库里没有记录、
+  `apm remove` 又删不掉的残留。被 `kill -9`/断电打断的事务会在下次
+  `install`/`upgrade`/`remove`/`clean` 时由 `apm_txn_recover` 自动回滚，
+  没有事务引用的 `.stage.*` 也会被清理。
+- 数据库里没有记录但包目录还在的残留，`sudo apm remove <包>` 会直接清理
+  （正常卸载按 `files.list` + 包目录清理，并删除所有用户的 `~/.apm/<包名>`）。
+- 写操作（install/remove/upgrade/update/autoremove/hold/unhold/clean/ssinstall/
+  ssaudit/migrate）会对 `$APM_STATE_DIR/.lock` 加 `flock` 排他锁，同时运行的两个
+  APM 会串行执行（后一个显示等待提示，默认一直等，可用 `APM_LOCK_TIMEOUT=<秒>`
+  限制）。锁由内核持有，进程退出/被 `kill -9` 时自动释放，不会留下死锁；只读命令
+  （list/search/show/run/launch 等）不拿锁。锁文件常驻，不要手动删除。
 - 包默认只能写自己的目录；addons 包写 `<base>/info_layer_addons.d/` 的登记文件是允许的。
 - 越界路径默认拒绝安装，确认可信后用 `--force-outside-paths`。
-- 卸载按 `files.list` + 包目录清理，并删除所有用户的 `~/.apm/<包名>`。
 - 数据库/索引/缓存在 `apm-conf` 下，和软件包目录分开；早期 2.0.x 的旧布局
   （`db`/`lists`/`cache` 直接在 `/var/lib/apm` 下）会在安装/升级时自动迁移。
 
@@ -153,6 +165,7 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 | `APM_KEYRING` | 仓库公钥路径 |
 | `APM_INSECURE=1` | 跳过仓库签名校验（不建议） |
 | `APM_NO_TRIGGERS=1` | 安装/卸载后不执行桌面集成等动作 |
+| `APM_LOCK_TIMEOUT` | 写操作等待并发锁的秒数（默认 0，表示一直等） |
 | `APM_DOWNLOAD_ENGINE=curl` | 强制使用 curl 下载 |
 | `APM_NO_PROGRESS=1` | 关闭下载进度条（非 TTY 会自动关闭） |
 | `IS_ACE_ENV` / `IS_APM_ENV` | 容器内标识（由 ace-run 设置） |
@@ -160,8 +173,9 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 ## 7. 工作原理
 
 1. **安装**：`apm update` 获取签名索引并缓存；`apm install` 解析依赖（`apm` 视为虚拟包），
-   下载 deb 并校验 SHA256，解包到 staging 做路径白名单检查，然后写入
-   `/var/lib/apm/<包名>/`，记录数据库；base 包额外执行 `ace-init`。
+   下载 deb 并校验 SHA256，解包到 staging 做路径白名单检查，然后在安装事务里写入
+   `/var/lib/apm/<包名>/`、执行 base 包的 `ace-init`、最后写数据库（`status` 是
+   “安装完成”的标记）；事务成功才删备份，失败/中断按事务清单回滚。
 2. **运行**：`apm run` 读取包的 `info` 依赖链，用 overlayfs 组合 base 层与应用层，
    再通过 bwrap 进入环境执行命令。
 3. **集成**：安装/卸载后执行触发动作（`amber-pm-dstore-patch`、`amber-pm-desktop-fix`、

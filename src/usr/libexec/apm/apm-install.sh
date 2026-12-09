@@ -65,6 +65,7 @@ apm_expand_pkg_patterns() { # 来源 包名...
             case "$source" in
                 repo) mapfile -t universe < <(apm_repo_names) ;;
                 installed) mapfile -t universe < <(apm_db_list) ;;
+                removable) mapfile -t universe < <({ apm_db_list; apm_pkg_leftovers; } | sort -u) ;;
                 *) mapfile -t universe < <({ apm_db_list; apm_repo_names; } | sort -u) ;;
             esac
             universe_ready=1
@@ -102,6 +103,25 @@ apm_home_dirs() {
     local h
     for h in /home/*; do
         [ -d "$h" ] && printf '%s\n' "$h"
+    done
+    return 0
+}
+
+# 没有数据库记录、但包目录还在的包（安装失败的残留）。
+# 早期版本安装失败只删 staging，已经写进 /var/lib/apm/<包名> 的文件会留下来，
+# 而 apm remove 只认数据库记录，于是这些目录永远删不掉。
+apm_pkg_leftovers() {
+    local d name
+    [ -d "$APM_STATE_DIR" ] || return 0
+    for d in "$APM_STATE_DIR"/*/; do
+        [ -d "$d" ] || continue
+        d="${d%/}"
+        name="${d##*/}"
+        case "$name" in
+            apm | apm-conf | .*) continue ;;
+        esac
+        [ -f "$APM_DB_DIR/$name/status" ] && continue
+        printf '%s\n' "$name"
     done
     return 0
 }
@@ -398,6 +418,252 @@ apm_base_init() { # 包名
 }
 
 # ---------------------------------------------------------------------------
+# 安装事务（失败/中断回滚）
+#
+# 安装会先把 deb 解到 staging，再合并进系统，然后跑 base 初始化、写数据库。
+# 如果后面任何一步失败（或用户 Ctrl+C、进程被杀），只删 staging 是不够的：
+# 系统里已经写了一半文件，而数据库里还没有这个包，`apm remove` 会说“未安装”，
+# 这些文件就成了删不掉的垃圾。
+#
+# 所以真正写系统的部分包在事务里，事务目录在 $APM_STATE_DIR/.txn.XXXXXX：
+#   created       本次新建的路径（回滚时删除）
+#   created-dirs  本次新建的目录（回滚时自底向上 rmdir，不碰宿主原有目录）
+#   backed        被覆盖/被清理的旧路径（安装前先挪进 backup/，回滚时挪回）
+#   backup/       旧路径的备份（同一文件系统内只是改名，不复制内容）
+#   meta          包名、包目录/数据库原先是否存在、staging 位置
+#   committed     成功标记；有这个文件说明安装已完成，残留目录直接删除即可
+#
+# 成功（commit）时连同备份一起删掉事务目录；失败（rollback）时按清单把系统
+# 恢复到安装前。被 kill -9 / 断电打断留下的 .txn.* 会在下次
+# install / upgrade / remove 时自动回滚。
+# ---------------------------------------------------------------------------
+_APM_TXN_DIR=""
+_APM_TXN_ACTIVE=0
+
+_apm_txn_meta() { # 事务目录 键
+    awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' \
+        "$1/meta" 2>/dev/null
+}
+
+# 逆序输出清单：回滚时先删子项、再删父目录
+_apm_txn_rev() { # 清单文件
+    if command -v tac >/dev/null 2>&1; then
+        tac -- "$1" 2>/dev/null
+    else
+        awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }' "$1" 2>/dev/null
+    fi
+}
+
+_apm_txn_begin() { # 包名 staging 文件清单
+    local pkg="$1" staging="$2" listfile="$3"
+    local tdir pkg_existed=0 db_existed=0
+    tdir="$(mktemp -d "$APM_STATE_DIR/.txn.XXXXXX" 2>/dev/null)" || {
+        log.error "$(apm_t "无法创建安装事务目录" "Unable to create the install transaction directory")"
+        return 1
+    }
+    if ! mkdir -p -- "$tdir/backup" 2>/dev/null ||
+       ! : > "$tdir/created" || ! : > "$tdir/created-dirs" || ! : > "$tdir/backed"; then
+        rm -rf -- "$tdir"
+        log.error "$(apm_t "无法初始化安装事务目录" "Unable to initialize the install transaction directory")"
+        return 1
+    fi
+    if [ -e "$(apm_pkg_root "$pkg")" ]; then pkg_existed=1; fi
+    if apm_db_installed "$pkg"; then db_existed=1; fi
+    if ! {
+        printf 'pkg=%s\n' "$pkg"
+        printf 'pkg_existed=%s\n' "$pkg_existed"
+        printf 'db_existed=%s\n' "$db_existed"
+        printf 'staging=%s\n' "$staging"
+        printf 'listfile=%s\n' "$listfile"
+    } > "$tdir/meta" 2>/dev/null; then
+        rm -rf -- "$tdir"
+        log.error "$(apm_t "无法写入安装事务信息" "Unable to write the install transaction metadata")"
+        return 1
+    fi
+    _APM_TXN_DIR="$tdir"
+    _APM_TXN_ACTIVE=1
+    return 0
+}
+
+# 把即将被覆盖/删除的旧路径挪进事务备份（回滚时挪回）
+#
+# 断电安全：记账（backed）和挪文件必须安排成“任何时刻断电都能恢复”：
+#   * 同一文件系统：rename 是原子的，先记账再 rename。断电时要么文件还在原处
+#     （回滚跳过不存在的备份），要么备份已经完整（回滚挪回），不会出现
+#     “已经挪走但没记账”导致旧文件被当成垃圾删掉的窗口。
+#   * 跨文件系统：mv 是复制+删除，可能留下半个备份。先完整复制成 .partial，
+#     改名为正式备份、记账，最后才删原文件；任何一步断电都还能保住原文件。
+_apm_txn_backup_path() { # 实际路径
+    local src="$1" rel dst tmp src_dev backup_dev
+    [ -n "${_APM_TXN_DIR:-}" ] && [ -d "$_APM_TXN_DIR" ] || return 0
+    [ -e "$src" ] || [ -L "$src" ] || return 0
+    rel="${src#/}"
+    dst="$_APM_TXN_DIR/backup/$rel"
+    mkdir -p -- "$(dirname -- "$dst")" 2>/dev/null || return 1
+
+    src_dev="$(stat -c %d -- "$src" 2>/dev/null)"
+    backup_dev="$(stat -c %d -- "$_APM_TXN_DIR/backup" 2>/dev/null)"
+    if [ -n "$src_dev" ] && [ "$src_dev" = "$backup_dev" ]; then
+        printf '%s\n' "$src" >> "$_APM_TXN_DIR/backed" 2>/dev/null || return 1
+        mv -f -- "$src" "$dst" 2>/dev/null || return 1
+        return 0
+    fi
+
+    tmp="${dst}.partial"
+    cp -a -- "$src" "$tmp" 2>/dev/null || {
+        rm -rf -- "$tmp" 2>/dev/null || true
+        return 1
+    }
+    if ! mv -f -- "$tmp" "$dst" 2>/dev/null; then
+        rm -rf -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "$src" >> "$_APM_TXN_DIR/backed" 2>/dev/null || return 1
+    rm -rf -- "$src" 2>/dev/null || true
+    return 0
+}
+
+_apm_txn_note_created() { # 清单文件 实际路径
+    printf '%s\n' "$2" >> "$1" 2>/dev/null
+}
+
+# 按事务目录里的清单回滚（live 事务和中断后恢复共用）
+_apm_txn_rollback_dir() { # 事务目录
+    local tdir="$1"
+    [ -d "$tdir" ] || return 0
+    local pkg pkg_existed db_existed staged listfile p dbdir
+    pkg="$(_apm_txn_meta "$tdir" pkg)"
+    pkg_existed="$(_apm_txn_meta "$tdir" pkg_existed)"
+    db_existed="$(_apm_txn_meta "$tdir" db_existed)"
+    staged="$(_apm_txn_meta "$tdir" staging)"
+    listfile="$(_apm_txn_meta "$tdir" listfile)"
+
+    # 1. 删除本次新建的文件/软链接/设备节点等（目录留给下一步 rmdir）
+    if [ -s "$tdir/created" ]; then
+        _apm_txn_rev "$tdir/created" | while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            rm -rf -- "$p" 2>/dev/null || true
+        done
+    fi
+
+    # 2. 删除本次新建的空目录（非空说明里面有不是本次安装创建的内容，保留）
+    if [ -s "$tdir/created-dirs" ]; then
+        _apm_txn_rev "$tdir/created-dirs" | while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            rmdir -- "$p" 2>/dev/null || true
+        done
+    fi
+
+    # 3. 数据库：新装时整个删掉（status 是“安装完成”的标记，没写成功就不算安装）；
+    #    升级时旧记录已经进了备份，本次新写的文件在 created 清单里，回滚时先删
+    #    再恢复旧记录，这里只清掉可能残留的临时文件。
+    if [ -n "$pkg" ]; then
+        dbdir="$APM_DB_DIR/$pkg"
+        if [ "$db_existed" = "1" ]; then
+            rm -f -- "$dbdir/.status.tmp" "$dbdir/.files.list.tmp" 2>/dev/null || true
+        else
+            rm -rf -- "$dbdir" 2>/dev/null || true
+        fi
+    fi
+
+    # 4. 把安装前挪走的旧文件挪回来（同一文件系统内是改名，不复制内容）
+    local restore_failed="$tdir/restore-failed"
+    : > "$restore_failed" 2>/dev/null || restore_failed=""
+    if [ -s "$tdir/backed" ]; then
+        _apm_txn_rev "$tdir/backed" | while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            local src="$tdir/backup$p" dst="$p"
+            [ -e "$src" ] || [ -L "$src" ] || continue
+            rm -rf -- "$dst" 2>/dev/null || true
+            mkdir -p -- "$(dirname -- "$dst")" 2>/dev/null || true
+            if ! mv -f -- "$src" "$dst" 2>/dev/null; then
+                if [ -n "$restore_failed" ]; then
+                    printf '%s\n' "$p" >> "$restore_failed" 2>/dev/null || true
+                fi
+            fi
+        done
+    fi
+
+    # 5. 新装时包目录整个删除：base 包初始化会往里解压 rootfs，这些文件不在
+    #    created 清单里，只靠清单删不干净。
+    if [ -n "$pkg" ] && [ "$pkg_existed" = "0" ]; then
+        rm -rf -- "$(apm_pkg_root "$pkg")" 2>/dev/null || true
+    fi
+
+    # 6. staging、清单和事务目录收尾
+    if [ -n "$staged" ]; then rm -rf -- "$staged" "$staged.list" 2>/dev/null || true; fi
+    if [ -n "$listfile" ]; then rm -f -- "$listfile" 2>/dev/null || true; fi
+    if [ -n "$restore_failed" ] && [ -s "$restore_failed" ]; then
+        log.error "$(printf "$(apm_t "回滚时有 %s 个旧文件无法恢复，备份保留在 %s/backup" "Failed to restore %s old file(s) while rolling back; the backup is kept in %s/backup")" \
+            "$(wc -l < "$restore_failed" | tr -d ' ')" "$tdir")"
+        return 1
+    fi
+    rm -rf -- "$tdir" 2>/dev/null || true
+    return 0
+}
+
+_apm_txn_rollback() {
+    [ "${_APM_TXN_ACTIVE:-0}" = "1" ] || return 0
+    _APM_TXN_ACTIVE=0
+    local tdir="${_APM_TXN_DIR:-}"
+    _APM_TXN_DIR=""
+    [ -n "$tdir" ] || return 0
+    log.warn "$(apm_t "安装未完成，正在回滚已写入的文件..." "Installation did not finish; rolling back written files...")"
+    if _apm_txn_rollback_dir "$tdir"; then
+        log.info "$(apm_t "已回滚到安装前的状态" "Rolled back to the state before installation")"
+    else
+        log.error "$(apm_t "回滚未完全成功，备份已保留，可重试或手动恢复" "Rollback did not fully succeed; the backup was kept for retry or manual recovery")"
+    fi
+    return 0
+}
+
+_apm_txn_commit() {
+    _APM_TXN_ACTIVE=0
+    trap - EXIT INT TERM HUP 2>/dev/null || true
+    [ -n "${_APM_TXN_DIR:-}" ] || return 0
+    local tdir="$_APM_TXN_DIR" staged listfile
+    _APM_TXN_DIR=""
+    staged="$(_apm_txn_meta "$tdir" staging)"
+    listfile="$(_apm_txn_meta "$tdir" listfile)"
+    # 先打成功标记再删备份：即使删除备份时被中断，下次清理也能知道安装其实
+    # 已经完成，不会把成功的安装又回滚掉。
+    : > "$tdir/committed" 2>/dev/null || true
+    if [ -n "$staged" ]; then rm -rf -- "$staged" "$staged.list" 2>/dev/null || true; fi
+    if [ -n "$listfile" ]; then rm -f -- "$listfile" 2>/dev/null || true; fi
+    rm -rf -- "$tdir/backup" 2>/dev/null || true
+    rm -rf -- "$tdir" 2>/dev/null || true
+    return 0
+}
+
+# 回滚上次被 kill -9/断电打断、没走完收尾的安装事务
+apm_txn_recover() {
+    local d pkg staged listfile
+    [ -d "$APM_STATE_DIR" ] || return 0
+    for d in "$APM_STATE_DIR"/.txn.*; do
+        [ -d "$d" ] || continue
+        pkg="$(_apm_txn_meta "$d" pkg)"
+        if [ -e "$d/committed" ]; then
+            # 安装其实已经完成，只是删备份时被打断；连带清掉 staging
+            staged="$(_apm_txn_meta "$d" staging)"
+            listfile="$(_apm_txn_meta "$d" listfile)"
+            if [ -n "$staged" ]; then rm -rf -- "$staged" "$staged.list" 2>/dev/null || true; fi
+            if [ -n "$listfile" ]; then rm -f -- "$listfile" 2>/dev/null || true; fi
+            rm -rf -- "$d" 2>/dev/null || true
+            continue
+        fi
+        log.warn "$(printf "$(apm_t "发现上次未完成的安装（%s），正在回滚..." "Found an unfinished installation of %s; rolling back...")" "${pkg:-?}")"
+        _apm_txn_rollback_dir "$d"
+        log.info "$(apm_t "上次的残留已回滚" "The previous leftovers have been rolled back")"
+    done
+    # 没有事务引用的 staging 目录：解包途中被 kill -9 留下的孤儿
+    for d in "$APM_STATE_DIR"/.stage.*; do
+        [ -e "$d" ] || continue
+        rm -rf -- "$d" 2>/dev/null || true
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # 应用 staging 到系统
 # ---------------------------------------------------------------------------
 _apm_apply_staging() { # staging
@@ -414,7 +680,10 @@ _apm_apply_staging() { # staging
     # 和 dpkg 一样：宿主机上已存在的目录不再出现在写入的 tar 流里，因此它们
     # 的权限、属主、时间戳都不会被改写；在其中新建文件时 mtime 由内核自然
     # 更新。只有缺失的目录才按包内属性创建，文件、软链接等仍用包内属性。
-    local list rc p
+    #
+    # 同时为安装事务记账：被覆盖的旧路径先挪进事务备份，新建的路径记进清单，
+    # 这样任何一步失败都能把系统恢复原样（见上面的安装事务说明）。
+    local list rc p rel target
     local -a tar_opts=()
     if tar --help 2>/dev/null | grep -q -- '--no-selinux'; then
         # 不让 staging 的 SELinux 标签覆盖目标路径，新路径按策略得到自己的标签
@@ -426,15 +695,33 @@ _apm_apply_staging() { # staging
         set -e
         set -o pipefail
         cd "$1" || exit 1
-        # 只列出宿主上还不存在的目录（find 保证父目录先于子目录）
+        # 目录：宿主上已存在的目录保持原样；缺失的记为新建（find 保证父目录
+        # 先于子目录）；被文件/软链接占位的先挪走，否则 tar 建不了目录。
         find . -mindepth 1 -type d -print0 | while IFS= read -r -d '' p; do
-            if [ -d "${APM_ROOT}/${p}" ]; then
+            rel="/${p#./}"
+            target="$(apm_p "$rel")"
+            if [ -d "$target" ]; then
                 continue
+            fi
+            if [ -e "$target" ] || [ -L "$target" ]; then
+                _apm_txn_backup_path "$target" || exit 1
+            else
+                _apm_txn_note_created "$_APM_TXN_DIR/created-dirs" "$target" || exit 1
             fi
             printf '%s\0' "$p"
         done
-        # 文件、软链接、设备节点等，按包内属性覆盖/新建
-        find . -mindepth 1 ! -type d -print0
+        # 文件、软链接、设备节点等：宿主上已存在的先挪进事务备份（回滚时挪回），
+        # 不存在的记为新建（回滚时删除）。
+        find . -mindepth 1 ! -type d -print0 | while IFS= read -r -d '' p; do
+            rel="/${p#./}"
+            target="$(apm_p "$rel")"
+            if [ -e "$target" ] || [ -L "$target" ]; then
+                _apm_txn_backup_path "$target" || exit 1
+            else
+                _apm_txn_note_created "$_APM_TXN_DIR/created" "$target" || exit 1
+            fi
+            printf '%s\0' "$p"
+        done
     ) > "$list"; then
         rm -f -- "$list"
         return 1
@@ -466,7 +753,12 @@ _apm_remove_obsolete_files() { # 包名 新文件清单
         [ -n "$f" ] || continue
         grep -Fxq -- "$f" "$new_list" 2>/dev/null && continue
         grep -Fxq -- "$f" "$other" 2>/dev/null && continue
-        rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
+        # 升级失败要能恢复旧版本，所以旧文件先进事务备份而不是直接删掉
+        if [ -n "${_APM_TXN_DIR:-}" ] && [ -d "$_APM_TXN_DIR" ]; then
+            _apm_txn_backup_path "${APM_ROOT}${f}" || true
+        else
+            rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
+        fi
     done < "$old_list"
     rm -f -- "$old_list" "$other"
     return 0
@@ -475,8 +767,12 @@ _apm_remove_obsolete_files() { # 包名 新文件清单
 # ---------------------------------------------------------------------------
 # 安装一个 deb
 # ---------------------------------------------------------------------------
-# 参数：deb 包名 [auto] [mode]
+# 参数：deb 包名 [auto] [mode] [force_outside]
 # mode: install / upgrade / reinstall
+#
+# 解包、写文件、base 初始化、写数据库都在子 shell 里完成：这样可以为本次
+# 安装单独挂 EXIT/信号 trap，任何失败或 Ctrl+C 都会回滚并把 staging 清掉，
+# 又不会污染父 shell 的 trap。
 apm_install_deb() {
     local deb="$1" pkg="$2" auto="${3:-0}" mode="${4:-install}"
     local force_outside="${5:-0}"
@@ -485,7 +781,7 @@ apm_install_deb() {
         log.error "$(apm_t "deb 不存在: $deb" "deb not found: $deb")"
         return 1
     }
-    local version arch depends isize staging listfile violations ctl_pkg
+    local version arch depends isize ctl_pkg
     ctl_pkg="$(apm_deb_control_field "$deb" Package)"
     if [ -n "$ctl_pkg" ] && [ "$ctl_pkg" != "$pkg" ]; then
         log.error "$(apm_t "deb 内包名（$ctl_pkg）与请求的包名（$pkg）不一致" "Package name in deb ($ctl_pkg) does not match requested package ($pkg)")"
@@ -500,13 +796,55 @@ apm_install_deb() {
         return 1
     }
 
+    log.info "$(printf "$(apm_tk install.installing "安装 %s %s" "Installing %s %s")" "$pkg" "$version")"
+
+    # 注意不能写成 `( ... ) || rc=$?`：那样整个子 shell 处在 || 列表里，
+    # 里面的失败处理会被 bash 的 set -e 豁免规则影响，容易漏回滚。
+    local rc=0
+    (
+        _apm_install_deb_transaction "$deb" "$pkg" "$auto" "$mode" "$force_outside" \
+            "$version" "$arch" "$depends" "$isize"
+    )
+    rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+            log.warn "$(printf "$(apm_t "%s: 安装被中断，已回滚" "%s: installation interrupted; rolled back")" "$pkg")"
+        else
+            log.error "$(printf "$(apm_t "%s: 安装失败，已回滚到安装前的状态" "%s: installation failed; rolled back to the previous state")" "$pkg")"
+        fi
+    fi
+    return "$rc"
+}
+
+# 事务内的完整安装流程（在子 shell 里运行，见 apm_install_deb）
+_apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架构 依赖 大小
+    local deb="$1" pkg="$2" auto="$3" mode="$4" force_outside="$5"
+    local version="$6" arch="$7" depends="$8" isize="$9"
+    local staging="" listfile="" violations is_base=0 old_version=""
+    local pkgdir dbdir sha=""
+
+    # staging 和事务都挂在 EXIT 上清理：解包到一半 Ctrl+C/失败也不会留下
+    # 临时目录或写了一半的文件。
+    _apm_install_exit_cleanup() {
+        _apm_txn_rollback
+        if [ -n "$staging" ]; then
+            rm -rf -- "$staging" "$staging.list" 2>/dev/null || true
+        fi
+        if [ -n "$listfile" ]; then
+            rm -f -- "$listfile" 2>/dev/null || true
+        fi
+    }
+    trap '_apm_install_exit_cleanup' EXIT
+    trap '_apm_install_abort 130' INT
+    trap '_apm_install_abort 143' TERM HUP
+
     staging="$(mktemp -d "$APM_STATE_DIR/.stage.XXXXXX" 2>/dev/null)" || {
         log.error "$(apm_t "无法创建临时目录" "Unable to create temporary directory")"
         return 1
     }
     listfile="${staging}.list"
     violations="$(apm_deb_stage_payload "$deb" "$pkg" "$staging" "$listfile")" || {
-        rm -rf -- "$staging" "$listfile"
         log.error "$(apm_t "$pkg: deb 解包失败" "$pkg: failed to unpack deb")"
         return 1
     }
@@ -517,49 +855,91 @@ apm_install_deb() {
             printf '%s\n' "$violations" | head -n 20 | sed 's/^/    /' >&2
             printf '%s\n' "$violations" | wc -l | awk '{ if ($1 > 20) print "    ...（共 " $1 " 个）" }' >&2
             log.error "$(apm_t "确认可信后可用 --force-outside-paths 强制安装" "If you trust it, use --force-outside-paths to install")"
-            rm -rf -- "$staging" "$listfile"
             return 1
         fi
         log.warn "$(apm_t "$pkg 将写入包目录之外的位置（--force-outside-paths 已启用）：" "$pkg will write outside its package directory (--force-outside-paths enabled):")"
         printf '%s\n' "$violations" | head -n 20 | sed 's/^/    /' >&2
     fi
 
-    local is_base=0
     if [ -f "$staging/var/lib/apm/$pkg/files/ace-env.tar.xz" ] &&
        [ -f "$staging/var/lib/apm/$pkg/files/bin/ace-init" ]; then
         is_base=1
     fi
 
-    local old_version=""
-    apm_db_installed "$pkg" && old_version="$(apm_db_version "$pkg")"
+    if apm_db_installed "$pkg"; then
+        old_version="$(apm_db_version "$pkg")"
+    fi
 
-    log.info "$(printf "$(apm_tk install.installing "安装 %s %s" "Installing %s %s")" "$pkg" "$version")"
+    # 从这里开始事务：下面任何一步失败，EXIT trap 都会把系统恢复原样。
+    _apm_txn_begin "$pkg" "$staging" "$listfile" || return 1
+
+    pkgdir="$(apm_pkg_root "$pkg")"
+    # 新装但包目录已经存在：只可能是上次失败留下的残留（数据库里没有记录）。
+    # 整体挪进事务备份，安装成功后随事务一起删掉；失败则原样恢复。
+    if [ "$mode" = "install" ] && [ -d "$pkgdir" ]; then
+        log.warn "$(printf "$(apm_t "%s: 检测到上次安装失败留下的目录，先清理再安装" "%s: found a directory left by a previous failed install; cleaning it up first")" "$pkg")"
+        _apm_txn_backup_path "$pkgdir" || return 1
+    fi
+
     _apm_apply_staging "$staging" || {
         log.error "$(apm_t "$pkg: 写入文件失败" "$pkg: failed to write files")"
-        rm -rf -- "$staging" "$listfile"
         return 1
     }
 
     if [ "$mode" = "upgrade" ] && [ -n "$old_version" ]; then
-        _apm_remove_obsolete_files "$pkg" "$listfile" || true
+        _apm_remove_obsolete_files "$pkg" "$listfile" || {
+            log.error "$(apm_t "$pkg: 清理旧版本文件失败" "$pkg: failed to clean up files from the old version")"
+            return 1
+        }
     fi
 
     if [ "$is_base" = "1" ]; then
-        if ! apm_base_init "$pkg"; then
-            rm -rf -- "$staging" "$listfile"
-            return 1
+        # base 升级会在 ace-init 里整体重新解压 rootfs：先把旧 rootfs 挪进事务
+        # 备份（同一文件系统内只是改名），失败时能原样换回来；顺带避免旧 rootfs
+        # 里被新版删掉的文件永远留在磁盘上。
+        if [ "$mode" != "install" ] && [ -d "$pkgdir/files/ace-env" ]; then
+            _apm_txn_backup_path "$pkgdir/files/ace-env" || return 1
         fi
+        apm_base_init "$pkg" || return 1
         apm_base_ensure_dirs "$pkg"
     fi
 
-    local sha=""
+    # 数据库最后写：status 是“安装完成”的标记，写到一半不能让它出现。
+    # 升级时先备份旧记录，回滚时恢复；新装时若残留半个记录目录也一并挪走。
+    dbdir="$APM_DB_DIR/$pkg"
+    if apm_db_installed "$pkg"; then
+        if [ -f "$dbdir/status" ]; then _apm_txn_backup_path "$dbdir/status" || return 1; fi
+        if [ -f "$dbdir/files.list" ]; then _apm_txn_backup_path "$dbdir/files.list" || return 1; fi
+    elif [ -e "$dbdir" ]; then
+        _apm_txn_backup_path "$dbdir" || return 1
+    fi
+    # 本次新写的数据库文件记进 created（回滚时删掉）；被替换的旧文件已经在
+    # 事务备份里，回滚时先删新文件再挪回旧文件。
+    if [ ! -e "$dbdir/status" ]; then
+        _apm_txn_note_created "$_APM_TXN_DIR/created" "$dbdir/status"
+    fi
+    if [ ! -e "$dbdir/files.list" ]; then
+        _apm_txn_note_created "$_APM_TXN_DIR/created" "$dbdir/files.list"
+    fi
     sha="$(sha256sum "$deb" | cut -d' ' -f1)"
-    apm_db_write_status "$pkg" "$version" "$arch" "$depends" "$isize" "$(basename "$deb")" "$sha" "$auto" "0" ||
-        log.warn "$(apm_t "$pkg: 写入数据库失败" "$pkg: failed to write database")"
-    apm_db_write_files "$pkg" "$listfile"
+    apm_db_write_files "$pkg" "$listfile" || {
+        log.error "$(apm_t "$pkg: 写入文件清单失败" "$pkg: failed to write the file list")"
+        return 1
+    }
+    apm_db_write_status "$pkg" "$version" "$arch" "$depends" "$isize" \
+        "$(basename "$deb")" "$sha" "$auto" "0" || {
+        log.error "$(apm_t "$pkg: 写入数据库失败" "$pkg: failed to write database")"
+        return 1
+    }
 
-    rm -rf -- "$staging" "$listfile"
+    _apm_txn_commit
     return 0
+}
+
+# 信号中断：忽略重复的 Ctrl+C，让 EXIT trap 把回滚/清理做完再退出
+_apm_install_abort() { # 退出码
+    trap '' INT TERM HUP 2>/dev/null || true
+    exit "$1"
 }
 
 # 安装一段依赖字符串（本地 deb 的 Depends 用）
@@ -975,7 +1355,11 @@ apm_cmd_install() {
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定要安装的软件包" "Please specify package(s) to install")"
 
     apm_require_root
+    # 先拿并发锁，再读数据库/回滚残留/动索引：两个 APM 同时改状态会互相破坏
+    apm_lock || return 1
     apm_state_init
+    # 上次安装被强杀/断电时留下的事务，先回滚掉再开始新的安装
+    apm_txn_recover
     apm_repo_ensure
 
     local p any_failed=0
@@ -1285,12 +1669,53 @@ apm_removal_order() { # 包名...
     [ ${#result[@]} -gt 0 ] && printf '%s\n' "${result[@]}"
 }
 
+# 清理没有数据库记录的包目录（安装失败留下的残留）
+_apm_remove_leftover() { # 包名
+    local pkg="$1" pkgdir h d f name legacy_link
+    pkgdir="$(apm_pkg_root "$pkg")"
+    log.warn "$(printf "$(apm_t "%s: 数据库里没有安装记录，但包目录还在（上次安装失败的残留），正在清理" "%s: no install record in the database, but a package directory exists (leftover from a failed install); cleaning up")" "$pkg")"
+    if ! rm -rf -- "$pkgdir" 2>/dev/null; then
+        log.error "$(printf "$(apm_t "%s: 无法删除残留目录 %s" "%s: cannot remove leftover directory %s")" "$pkg" "$pkgdir")"
+        return 1
+    fi
+    # addons 登记文件名形如 50-<包名>，按名字清掉
+    for d in "$APM_ROOT"/var/lib/apm/*/info_layer_addons.d; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -e "$f" ] || continue
+            name="${f##*/}"
+            name="${name#*-}"
+            if [ "$name" = "$pkg" ]; then
+                rm -f -- "$f" 2>/dev/null || true
+            fi
+        done
+        rmdir -- "$d" 2>/dev/null || true
+    done
+    # 应用数据（与正常卸载保持一致）
+    while IFS= read -r h; do
+        [ -n "$h" ] || continue
+        rm -rf -- "${h}/.apm/${pkg}" 2>/dev/null || true
+    done < <(apm_home_dirs)
+    legacy_link="${APM_ROOT}/var/lib/apm/apm/files/ace-env/var/lib/apm/${pkg}"
+    [ -L "$legacy_link" ] && rm -f -- "$legacy_link" 2>/dev/null || true
+    apm_db_remove "$pkg"
+    log.info "$(printf "$(apm_t "%s: 残留已清理" "%s: leftovers cleaned up")" "$pkg")"
+    return 0
+}
+
 apm_remove_pkg() { # 包名 [force]
     local pkg="$1" force="${2:-0}"
-    apm_db_installed "$pkg" || {
+    local pkgdir
+    pkgdir="$(apm_pkg_root "$pkg")"
+    if ! apm_db_installed "$pkg"; then
+        # 没记录但目录还在：安装失败留下的垃圾，删掉它而不是报“未安装”
+        if [ -d "$pkgdir" ] || [ -L "$pkgdir" ]; then
+            _apm_remove_leftover "$pkg"
+            return $?
+        fi
         log.error "$(printf "$(apm_tk remove.not_installed "未安装: %s" "Not installed: %s")" "$pkg")"
         return 1
-    }
+    fi
 
     local rdeps
     rdeps="$(apm_installed_rdepends "$pkg")"
@@ -1371,20 +1796,24 @@ apm_cmd_remove() {
     done
     [ ${#packages[@]} -gt 0 ] || die "$(apm_t "请指定要卸载的软件包" "Please specify package(s) to remove")"
     apm_require_root
+    apm_lock || return 1
+    apm_state_init
+    apm_txn_recover
 
-    # 包名支持通配符（只在已安装的包里匹配）
+    # 包名支持通配符（匹配已安装的包，以及安装失败留下的残留目录）
     local p expanded_out
-    expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
+    expanded_out="$(apm_expand_pkg_patterns removable "${packages[@]}")" || return 1
     packages=()
     while IFS= read -r p; do
         [ -n "$p" ] && packages+=("$p")
     done <<< "$expanded_out"
 
     for p in "${packages[@]}"; do
-        apm_db_installed "$p" || {
-            log.error "$(apm_t "$(apm_t "未安装: $p" "Not installed: $p")" "Not installed: $p")"
+        if ! apm_db_installed "$p" &&
+           [ ! -e "$(apm_pkg_root "$p")" ] && [ ! -L "$(apm_pkg_root "$p")" ]; then
+            log.error "$(apm_t "未安装: $p" "Not installed: $p")"
             return 1
-        }
+        fi
     done
 
     # 计算依赖闭包和卸载顺序（依赖它的包先删）
@@ -1465,6 +1894,9 @@ apm_cmd_autoremove() {
         shift
     done
     apm_require_root
+    apm_lock || return 1
+    apm_state_init
+    apm_txn_recover
     local any_failed=0 p expanded_out
     if [ ${#packages[@]} -gt 0 ]; then
         expanded_out="$(apm_expand_pkg_patterns installed "${packages[@]}")" || return 1
@@ -1509,7 +1941,9 @@ apm_cmd_upgrade() {
         shift
     done
     apm_require_root
+    apm_lock || return 1
     apm_state_init
+    apm_txn_recover
     apm_repo_ensure
 
     local -a targets=()
@@ -1588,6 +2022,8 @@ apm_cmd_upgrade() {
 # ---------------------------------------------------------------------------
 apm_cmd_hold() {
     apm_require_root
+    apm_lock || return 1
+    apm_state_init
     local p any_failed=0 expanded_out
     expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
     while IFS= read -r p; do
@@ -1604,6 +2040,8 @@ apm_cmd_hold() {
 
 apm_cmd_unhold() {
     apm_require_root
+    apm_lock || return 1
+    apm_state_init
     local p any_failed=0 expanded_out
     expanded_out="$(apm_expand_pkg_patterns installed "$@")" || return 1
     while IFS= read -r p; do
@@ -1884,6 +2322,10 @@ apm_cmd_download() {
 
 apm_cmd_clean() {
     apm_require_root
+    apm_lock || return 1
+    apm_state_init
+    # 顺便处理被强杀/断电打断的安装事务
+    apm_txn_recover
     local n=0 f
     if [ -d "$APM_CACHE_DIR" ]; then
         for f in "$APM_CACHE_DIR"/*.deb; do
@@ -1914,7 +2356,13 @@ apm_run_triggers() { # [remove]
         amber-pm-desktop-fix >/dev/null 2>&1 || log.warn "$(apm_t "amber-pm-desktop-fix 执行失败" "amber-pm-desktop-fix failed")"
     fi
     if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime ]; then
-        update-mime-database /usr/share/mime >/dev/null 2>&1 &
+        # 关掉并发锁 fd 再后台执行：否则这个可能比 apm 活得更久的进程会一直
+        # 占着安装锁，下一次 apm 命令就得等它退出。
+        local lockfd="${APM_LOCK_FD:-}"
+        (
+            if [ -n "$lockfd" ]; then eval "exec ${lockfd}>&-" 2>/dev/null; fi
+            update-mime-database /usr/share/mime >/dev/null 2>&1
+        ) &
     fi
     # 为所有带 rootfs 的包配置 NVIDIA 驱动
     local d

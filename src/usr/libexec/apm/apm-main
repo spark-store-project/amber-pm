@@ -898,7 +898,8 @@ apm_debug_info() {
     _section "$(apm_t "环境变量覆盖" "Environment overrides")"
     local shown=0 v
     for v in APM_ROOT APM_STATE_DIR APM_REPO_URL APM_SPARK_URL APM_KEYRING \
-             APM_INSECURE APM_DEBUG APM_NO_TRIGGERS APM_DOWNLOAD_ENGINE APM_HOME_DIRS; do
+             APM_INSECURE APM_DEBUG APM_NO_TRIGGERS APM_DOWNLOAD_ENGINE APM_HOME_DIRS \
+             APM_LOCK_TIMEOUT; do
         if [ -n "${!v:-}" ]; then
             printf '  %s=%s\n' "$v" "${!v}"
             shown=1

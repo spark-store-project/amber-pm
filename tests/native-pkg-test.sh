@@ -275,6 +275,7 @@ run_apm() {
         APM_DEBUG="${APM_DEBUG:-0}" \
         APM_BASE_INIT_FORCE=1 \
         APM_TEST_INIT_MARKER="$WORK/init.marker" \
+        APM_LOCK_TIMEOUT="${APM_LOCK_TIMEOUT:-}" \
         APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-curl}" \
         bash "$APM_MAIN" "$@" 2>&1
 }
@@ -915,7 +916,7 @@ assert_eq "desktop-fix 不改动系统图标路径" \
     "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/host.desktop")"
 
 # ===========================================================================
-# 14. 帮助信息：默认只列常用命令，高级命令/ssinstall/ssaudit/彩蛋进 --help-all
+# 15. 帮助信息：默认只列常用命令，高级命令/ssinstall/ssaudit/彩蛋进 --help-all
 # ===========================================================================
 help_out="$(run_apm --help)"
 assert_contains "默认帮助包含常用安装命令" "$help_out" "install <包>"
@@ -965,6 +966,194 @@ noshow="$(bash -c '
     printf "%s" "$APM_CURSOR_HIDDEN"
 ' 2>/dev/null)"
 assert_eq "非 TTY 不隐藏光标" "0" "$noshow"
+
+# ===========================================================================
+# 16. 安装失败回滚：不能留下数据库里没有记录、apm remove 删不掉的垃圾
+# ===========================================================================
+# fake-blocked 2.0 会写入包目录之外的一个只读目录：解包到一半 tar 会失败，
+# 正好覆盖“文件已经写进系统、后面才失败”的路径，用来验证失败回滚。
+build_blocked_deb() { # 版本 是否越界(0/1) 输出 deb
+    rm -rf "$WORK/data/fake-blocked"
+    local d
+    d="$(pkg_data fake-blocked)"
+    mkdir -p "$d/var/lib/apm/fake-blocked/files/core/opt/fb" \
+             "$d/var/lib/apm/fake-blocked/entries/applications"
+    printf 'fake-base\n' > "$d/var/lib/apm/fake-blocked/info"
+    printf '%s\n' "$1" > "$d/var/lib/apm/fake-blocked/files/core/opt/fb/version.txt"
+    printf '%s\n' "$1" > "$d/var/lib/apm/fake-blocked/files/core/opt/fb/only-in-$1"
+    printf 'desktop\n' > "$d/var/lib/apm/fake-blocked/entries/applications/fake-blocked.desktop"
+    if [ "$2" = "1" ]; then
+        mkdir -p "$d/opt/readonly"
+        printf 'outside\n' > "$d/opt/readonly/blocked"
+    fi
+    make_deb "$3" fake-blocked "$1" "" "$d"
+}
+
+# 1.0：干净版本，可以正常安装
+build_blocked_deb 1.0 0 "$WORK/debs/fake-blocked_1.0_all.deb"
+cp "$WORK/debs/fake-blocked_1.0_all.deb" "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+run_apm install -y fake-blocked >/dev/null
+assert_eq "回滚测试包基线版本" "1.0" \
+    "$(cat "$(state)/fake-blocked/files/core/opt/fb/version.txt" 2>/dev/null)"
+
+# 2.0：新增文件 + 一个越界路径（只读目录里写不进去）
+build_blocked_deb 2.0 1 "$WORK/debs/fake-blocked_2.0_all.deb"
+rm -f "$REPO/pool/fake-blocked_1.0_all.deb"
+cp "$WORK/debs/fake-blocked_2.0_all.deb" "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+mkdir -p "$ROOT/opt/readonly"
+
+# 16.1 升级失败：旧版本的文件和数据库记录都要恢复，新版本文件不能残留
+chmod 0555 "$ROOT/opt/readonly"
+out="$(run_apm install -y --force-outside-paths 'fake-blocked=2.0')" || true
+chmod 0755 "$ROOT/opt/readonly"
+assert_contains "升级失败时提示回滚" "$out" "正在回滚已写入的文件"
+assert_contains "升级失败时报告已回滚" "$out" "安装失败，已回滚到安装前的状态"
+assert_eq "升级失败后数据库版本仍是 1.0" "1.0" \
+    "$(awk '$1=="Version:"{print $2; exit}' "$(state)/apm-conf/db/fake-blocked/status")"
+assert_eq "升级失败后文件内容恢复为 1.0" "1.0" \
+    "$(cat "$(state)/fake-blocked/files/core/opt/fb/version.txt" 2>/dev/null)"
+assert_file "$(state)/fake-blocked/files/core/opt/fb/only-in-1.0" \
+    "升级失败后旧版本独有文件恢复"
+assert_no_file "$(state)/fake-blocked/files/core/opt/fb/only-in-2.0" \
+    "升级失败后新版本文件不残留"
+assert_no_file "$ROOT/opt/readonly/blocked" "升级失败后越界文件不残留"
+assert_eq "升级失败后没有事务残留" "" \
+    "$(find "$(state)" -maxdepth 1 -name '.txn.*' -print 2>/dev/null)"
+
+# 16.2 重新安装时自动清理上次失败留下的目录
+run_apm remove -y fake-blocked >/dev/null
+mkdir -p "$(state)/fake-blocked/files/core/opt/fb"
+printf 'junk\n' > "$(state)/fake-blocked/files/core/opt/fb/junk"
+out="$(run_apm install -y --force-outside-paths fake-blocked)"
+assert_contains "安装时提示清理残留" "$out" "上次安装失败留下的目录"
+assert_no_file "$(state)/fake-blocked/files/core/opt/fb/junk" "残留垃圾被清理"
+assert_eq "重新安装成功" "2.0" \
+    "$(cat "$(state)/fake-blocked/files/core/opt/fb/version.txt" 2>/dev/null)"
+
+# 16.3 新装失败：包目录、数据库、staging、事务目录都不能残留
+run_apm remove -y fake-blocked >/dev/null
+chmod 0555 "$ROOT/opt/readonly"
+out="$(run_apm install -y --force-outside-paths fake-blocked)" || true
+chmod 0755 "$ROOT/opt/readonly"
+assert_contains "新装失败时提示回滚" "$out" "正在回滚已写入的文件"
+assert_contains "新装失败时报告已回滚" "$out" "安装失败，已回滚到安装前的状态"
+assert_no_file "$(state)/fake-blocked" "新装失败后包目录不残留"
+assert_no_file "$(state)/apm-conf/db/fake-blocked" "新装失败后数据库记录不残留"
+assert_no_file "$ROOT/opt/readonly/blocked" "新装失败后越界文件不残留"
+assert_eq "新装失败后没有 staging/事务残留" "" \
+    "$(find "$(state)" -maxdepth 1 \( -name '.txn.*' -o -name '.stage.*' \) -print 2>/dev/null)"
+
+# 16.4 数据库里没有记录、但目录还在的残留：apm remove 必须能清理
+mkdir -p "$(state)/ghost-app/files/core" "$HOMES/.apm/ghost-app"
+printf 'junk\n' > "$(state)/ghost-app/files/core/junk"
+out="$(run_apm remove -y ghost-app)"
+assert_contains "残留目录会被识别" "$out" "残留"
+assert_no_file "$(state)/ghost-app" "apm remove 清掉残留包目录"
+assert_no_file "$HOMES/.apm/ghost-app" "apm remove 清掉残留的用户数据"
+mkdir -p "$(state)/ghost-two"
+out="$(run_apm remove -y 'ghost-*')"
+assert_no_file "$(state)/ghost-two" "通配符也能匹配残留目录"
+
+# 16.5 被 kill -9/断电打断的事务：下次命令自动回滚
+tdir="$(state)/.txn.recover-test"
+mkdir -p "$tdir/backup$(state)/restore-pkg"
+printf 'pkg=restore-pkg\npkg_existed=1\ndb_existed=0\nstaging=\nlistfile=\n' > "$tdir/meta"
+printf 'old\n' > "$tdir/backup$(state)/restore-pkg/old.txt"
+printf '%s\n' "$(state)/restore-pkg/old.txt" > "$tdir/backed"
+printf '%s\n' "$(state)/restore-pkg/new.txt" > "$tdir/created"
+mkdir -p "$(state)/restore-pkg"
+printf 'half\n' > "$(state)/restore-pkg/new.txt"
+out="$(run_apm clean)"
+assert_contains "发现中断的事务并回滚" "$out" "上次未完成的安装"
+assert_eq "事务备份的旧文件已挪回" "old" \
+    "$(cat "$(state)/restore-pkg/old.txt" 2>/dev/null)"
+assert_no_file "$(state)/restore-pkg/new.txt" "事务新建的半成品已删除"
+assert_no_file "$tdir" "事务目录已清理"
+run_apm remove -y restore-pkg >/dev/null
+
+# 16.6 解包途中被 kill -9：没有事务引用的 staging 也要清掉
+mkdir -p "$(state)/.stage.orphan"
+printf 'half\n' > "$(state)/.stage.orphan/half"
+printf 'x\n' > "$(state)/.stage.orphan.list"
+out="$(run_apm clean)"
+assert_no_file "$(state)/.stage.orphan" "孤儿 staging 目录已清理"
+assert_no_file "$(state)/.stage.orphan.list" "孤儿 staging 清单已清理"
+
+# 16.7 事务单元测试：直接验证“覆盖的旧文件恢复、新建的文件/目录删除”
+TXNROOT="$WORK/txn-unit"
+rm -rf "$TXNROOT"
+mkdir -p "$TXNROOT/root/var/lib/apm/demo/files" "$TXNROOT/state" \
+         "$TXNROOT/stage/var/lib/apm/demo/files/newdir"
+printf 'old-content\n' > "$TXNROOT/root/var/lib/apm/demo/files/keep"
+printf 'new-content\n' > "$TXNROOT/stage/var/lib/apm/demo/files/keep"
+printf 'added\n' > "$TXNROOT/stage/var/lib/apm/demo/files/added"
+printf 'nested\n' > "$TXNROOT/stage/var/lib/apm/demo/files/newdir/nested"
+env APM_ROOT="$TXNROOT/root" APM_STATE_DIR="$TXNROOT/state" APM_LANG=en bash -c '
+    . "$1/src/usr/libexec/apm/apm-lib.sh"
+    . "$1/src/usr/libexec/apm/apm-install.sh"
+    _apm_txn_begin demo "$2" "$2.list" || exit 1
+    trap "_apm_txn_rollback" EXIT
+    _apm_apply_staging "$2" || exit 1
+    exit 1   # 模拟写入之后失败，EXIT trap 负责回滚
+' _ "$REPO_ROOT" "$TXNROOT/stage" > "$WORK/txn-unit.out" 2>&1 || true
+assert_eq "事务回滚恢复被覆盖的旧文件" "old-content" \
+    "$(cat "$TXNROOT/root/var/lib/apm/demo/files/keep" 2>/dev/null)"
+assert_no_file "$TXNROOT/root/var/lib/apm/demo/files/added" "事务回滚删除本次新建的文件"
+assert_no_file "$TXNROOT/root/var/lib/apm/demo/files/newdir" "事务回滚删除本次新建的目录"
+assert_eq "事务回滚后没有事务目录" "" \
+    "$(find "$TXNROOT/state" -maxdepth 1 -name '.txn.*' -print 2>/dev/null)"
+assert_eq "事务回滚后没有 staging 残留" "" \
+    "$(find "$TXNROOT/state" -maxdepth 1 -name '.stage.*' -print 2>/dev/null)"
+
+# ===========================================================================
+# 17. 并发锁：写操作互斥、可等待/超时，只读命令不受影响
+# ===========================================================================
+lockfile="$(state)/.lock"
+mkdir -p "$(state)"
+rm -f "$WORK/lock-ready"
+( flock 9; : > "$WORK/lock-ready"; sleep 30 ) 9>>"$lockfile" &
+lock_holder=$!
+for _i in $(seq 1 200); do [ -e "$WORK/lock-ready" ] && break; sleep 0.02; done
+assert_file "$WORK/lock-ready" "测试进程已占用 APM 锁"
+
+# 17.1 写操作默认等待；APM_LOCK_TIMEOUT 可以限制等待时间并报错
+SECONDS=0
+out="$(APM_LOCK_TIMEOUT=1 run_apm clean)" || true
+elapsed=$SECONDS
+assert_contains "写操作等待并发锁" "$out" "另一个 APM 操作正在进行"
+assert_contains "写操作等待并发锁超时" "$out" "等待 APM 并发锁超时"
+if [ "$elapsed" -ge 1 ]; then pass; else fail "并发锁超时没有等待（elapsed=$elapsed）"; fi
+
+# 17.2 只读命令不拿锁：锁被占用时仍然可用
+out="$(run_apm list --installed)"
+assert_contains "只读命令不受并发锁影响" "$out" "Listing..."
+
+# 17.3 写操作会一直等到锁释放（默认无超时），然后正常执行
+wait_out="$WORK/lock-wait.out"
+( run_apm clean > "$wait_out" 2>&1 ) &
+lock_waiter=$!
+wait_msg=0
+for _i in $(seq 1 200); do
+    if grep -q '另一个 APM 操作正在进行' "$wait_out" 2>/dev/null; then
+        wait_msg=1
+        break
+    fi
+    sleep 0.02
+done
+if [ "$wait_msg" = "1" ]; then pass; else fail "写操作没有提示正在等待锁"; fi
+kill "$lock_holder" 2>/dev/null || true
+wait "$lock_holder" 2>/dev/null || true
+wait "$lock_waiter" 2>/dev/null || true
+assert_contains "锁释放后等待的写操作继续执行" "$(cat "$wait_out" 2>/dev/null)" "已清理"
+
+# 17.4 锁完全释放后，普通写操作不再等待
+out="$(APM_LOCK_TIMEOUT=5 run_apm clean)"
+assert_contains "锁释放后写操作直接成功" "$out" "已清理"
+assert_file "$lockfile" "锁文件常驻（删除会让并发进程各拿一把锁）"
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

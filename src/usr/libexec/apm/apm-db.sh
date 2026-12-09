@@ -48,12 +48,15 @@ apm_db_count() {
 }
 
 # 写入状态：参数依次为 包名 版本 架构 依赖 安装大小KB 来源 SHA256 Auto Held
+# 先写临时文件再改名：安装途中被打断时，status 要么是旧的、要么是完整的新的，
+# 不会出现只有一半内容（或空文件）的“已安装”记录。
 apm_db_write_status() {
     local pkg="$1" version="$2" arch="$3" depends="$4" size="$5" source="$6" sha="$7" auto="$8" held="$9"
-    local dir
+    local dir tmp
     dir="$(apm_db_pkg_dir "$pkg")"
     mkdir -p "$dir" || return 1
-    {
+    tmp="$dir/.status.tmp"
+    if ! {
         printf 'Package: %s\n' "$pkg"
         printf 'Status: install ok installed\n'
         printf 'Version: %s\n' "$version"
@@ -65,14 +68,37 @@ apm_db_write_status() {
         printf 'Auto: %s\n' "${auto:-0}"
         printf 'Held: %s\n' "${held:-0}"
         printf 'Installed-At: %s\n' "$(date +%s)"
-    } > "$dir/status"
+    } > "$tmp" 2>/dev/null; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mv -f -- "$tmp" "$dir/status" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    return 0
 }
 
+# 写文件清单（同样先写临时文件再改名；清单写不出来就按安装失败处理，
+# 否则以后卸载/升级会漏掉这些文件，留下删不掉的垃圾）
 apm_db_write_files() { # 包名 文件清单
-    local dir
+    local dir tmp
     dir="$(apm_db_pkg_dir "$1")"
     mkdir -p "$dir" || return 1
-    sort -u "$2" > "$dir/files.list" 2>/dev/null || : > "$dir/files.list"
+    tmp="$dir/.files.list.tmp"
+    if [ -f "$2" ]; then
+        if ! sort -u -- "$2" > "$tmp" 2>/dev/null; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+    elif ! : > "$tmp" 2>/dev/null; then
+        return 1
+    fi
+    mv -f -- "$tmp" "$dir/files.list" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    return 0
 }
 
 apm_db_files() { # 包名

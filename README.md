@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.0.10
+APM - Amber Package Manager 2.1.0~beta1
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -119,6 +119,21 @@ Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, downloa
   then installed in dependency order; a failed download aborts before anything
   is installed (no half-installed state). Each package is reported as
   "verifying contents (path check)", "unpacking", and "installing".
+- Write operations (install/remove/upgrade/update/autoremove/hold/...) take an
+  exclusive `flock` on `/var/lib/apm/.lock`, so two concurrent APM processes run
+  one after another (the second shows a waiting message; it waits indefinitely by
+  default and `APM_LOCK_TIMEOUT=<seconds>` bounds the wait). The kernel releases
+  the lock when a process exits, including `kill -9`, so no stale lock can wedge
+  APM. Read-only commands (`list`/`search`/`show`/`run`/`launch`) do not take it.
+- Installing a single package is transactional: if unpacking, writing files,
+  base-environment initialization, or writing the database fails — or the user
+  presses Ctrl+C — everything already written is removed, old files that were
+  overwritten or made obsolete are restored, and temporary directories are
+  cleaned up. No "directory on disk with no database record" leftovers that
+  `apm remove` refuses to delete; a failed upgrade returns to the old version.
+  Transactions interrupted by `kill -9` / power loss are rolled back on the
+  next `install`/`upgrade`/`remove`/`clean`, and a leftover package directory
+  without a database record can be removed with `sudo apm remove <package>`.
 - Package arguments of `install`, `remove`, `upgrade`, `hold`/`unhold`, `show`,
   `policy`, `depends`/`rdepends`, and `download` accept `*`, `?`, and `[]`
   globs. Patterns are expanded against the repository index and installed
