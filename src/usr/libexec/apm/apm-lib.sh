@@ -78,6 +78,8 @@ APM_SPARK_URL="${APM_SPARK_URL:-https://d.spark-app.store}"
 APM_KEYRING="${APM_KEYRING:-${APM_ROOT}/etc/apt/trusted.gpg.d/apm.gpg}"
 APM_INSECURE="${APM_INSECURE:-0}"
 APM_DEBUG="${APM_DEBUG:-0}"
+# 下载仓库索引/软件包时使用的 UA；APM_VERSION 由 apm-main 设置
+APM_USER_AGENT="${APM_USER_AGENT:-apm/${APM_VERSION:-unknown}}"
 APM_NO_TRIGGERS="${APM_NO_TRIGGERS:-0}"
 APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-auto}"
 # 运维策略：索引最长多久自动刷新、下载缓存上限、安装空间预检的余量
@@ -833,6 +835,7 @@ _apm_curl_download_worker() { # dest url...
         # --speed-limit/--speed-time：多久没有速度就放弃，源挂住时不会一直卡着
         if curl -fL --retry "${APM_MAXRETRY:-2}" --connect-timeout "${APM_CONNECT_TIMEOUT:-30}" \
             --speed-limit 1024 --speed-time "${APM_DL_TIMEOUT:-40}" --max-time 0 \
+            --user-agent "$APM_USER_AGENT" \
             --silent --show-error -o "${dest}.part" "$u"; then
             return 0
         fi
@@ -1049,7 +1052,7 @@ apm_download_one() { # url dest [label] [total]
             local dir_e out_e ua_e
             dir_e="$(_apm_json_escape "$dir")"
             out_e="$(_apm_json_escape "$base")"
-            ua_e="$(_apm_json_escape "aptss/4.x apm/${APM_VERSION:-2}")"
+            ua_e="$(_apm_json_escape "$APM_USER_AGENT")"
             local opts
             opts="{\"dir\":\"$dir_e\",\"out\":\"$out_e\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"connect-timeout\":\"${APM_CONNECT_TIMEOUT:-30}\",\"timeout\":\"${APM_DL_TIMEOUT:-40}\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
             resp="$(_apm_aria2_rpc "$rpc_port" "$rpc_secret" aria2.addUri ",[$urls_json],$opts")"
@@ -1203,7 +1206,7 @@ apm_download_one() { # url dest [label] [total]
 apm_http_get() { # url dest
     local url="$1" dest="$2" tmp
     local -a copts=(-fL --retry "${APM_MAXRETRY:-2}" --retry-delay 1 \
-        --connect-timeout 30 --max-time 600)
+        --connect-timeout 30 --max-time 600 --user-agent "$APM_USER_AGENT")
     if [ -t 2 ]; then
         copts+=(--progress-bar)
     else

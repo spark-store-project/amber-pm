@@ -1319,5 +1319,28 @@ conf_val="$(env -u APM_NO_AUTO_UPDATE APM_ROOT="$ROOT" APM_CACHE_MAX_MB=9 bash -
 assert_eq "环境变量优先于配置文件" "9|1" "$conf_val"
 rm -f "$ROOT/etc/apm/apm.conf"
 
+# 18.6 下载 UA：apm/<版本号>，索引/配置与软件包下载都要带
+UA_WORK="$WORK/ua"
+rm -rf "$UA_WORK"
+mkdir -p "$UA_WORK/bin"
+cat > "$UA_WORK/bin/curl" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" > "$UA_ARGS_FILE"
+out=""
+prev=""
+for a in "$@"; do
+    [ "$prev" = "-o" ] && out="$a"
+    prev="$a"
+done
+[ -n "$out" ] || exit 22
+printf 'ok\n' > "$out"
+EOF
+chmod 0755 "$UA_WORK/bin/curl"
+PATH="$UA_WORK/bin:$PATH" UA_ARGS_FILE="$UA_WORK/args" APM_VERSION=9.9.9 \
+    bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; apm_http_get "https://example.invalid/x" "$2"' \
+    _ "$REPO_ROOT" "$UA_WORK/dest"
+assert_contains "索引/配置下载带 apm 版本 UA" "$(cat "$UA_WORK/args")" "--user-agent"
+assert_contains "索引/配置下载 UA 为 apm/9.9.9" "$(cat "$UA_WORK/args")" "apm/9.9.9"
+
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

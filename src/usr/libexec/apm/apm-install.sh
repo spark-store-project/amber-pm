@@ -1189,7 +1189,7 @@ _apm_parallel_fetch() { # 包名...
         done
         d="$(dirname -- "${JOB_DEST[$i]}")"
         e="$(basename -- "${JOB_DEST[$i]}")"
-        ua_e="$(_apm_json_escape "aptss/4.x apm/${APM_VERSION:-2}")"
+        ua_e="$(_apm_json_escape "$APM_USER_AGENT")"
         opts="{\"dir\":\"$(_apm_json_escape "$d")\",\"out\":\"$(_apm_json_escape "$e")\",\"split\":\"$split\",\"max-connection-per-server\":\"$maxconn\",\"min-split-size\":\"${APM_MINSPLITSZ:-1M}\",\"continue\":\"true\",\"check-certificate\":\"false\",\"user-agent\":\"$ua_e\",\"max-tries\":\"${APM_MAXRETRY:-2}\",\"retry-wait\":\"1\",\"connect-timeout\":\"${APM_CONNECT_TIMEOUT:-30}\",\"timeout\":\"${APM_DL_TIMEOUT:-40}\",\"stream-piece-selector\":\"${APM_PIECEALGO:-default}\",\"file-allocation\":\"none\"}"
         [ "$first" = "1" ] || body+=","
         first=0
