@@ -29,13 +29,20 @@ usage() {
     echo "  deb文件路径  要转换的DEB文件路径（非手动且非空模式下必填）"
     echo "  --pkgname    可选参数，指定新包的包名（默认使用原DEB包名）"
     echo "  --version    可选参数，指定新包的版本号（默认在原版本后追加'-apm'）"
+    echo "  --host-bin   可选参数，创建 entries/bin/<命令名> 并在安装时链接到"
+    echo "               /usr/local/bin（多个用逗号分隔，也可重复指定；自动转换也适用）"
+    echo "               auto=从 desktop 的 Exec 推断（自动转换默认开启）"
+    echo "  --no-host-bin 不自动生成主机命令（自动转换默认会尝试推断）"
     echo ""
     echo "示例:"
     echo "  $SCRIPT_NAME --base amber-pm-trixie /path/to/package.deb"
     echo "  $SCRIPT_NAME --base amber-pm-trixie amber-pm-trixie-gxde-base /path/to/package.deb"
     echo "  $SCRIPT_NAME --base amber-pm-trixie --addons amber-pm-trixie-nvidia-addons /path/to/package.deb"
+    echo "  $SCRIPT_NAME --base amber-pm-trixie --host-bin steam /path/to/package.deb"
     echo "  $SCRIPT_NAME --manual --base amber-pm-trixie   # 只融合挂载并进入手动 shell"
     echo "  $SCRIPT_NAME --manual --base amber-pm-trixie --pkgname newpkg --version 1.2.3 /path/to/package.deb"
+    echo ""
+    echo "环境变量: APM_CONVERT_CRAFT_ROOT 可指定临时工作目录的父目录（默认 \$HOME）"
     echo ""
     echo "说明: 最下层的base在最后面，从上到下写base"
 }
@@ -45,10 +52,39 @@ BASENAMES=()        # 存放实际用于构建 overlay 的 base（可能会被�
 BASENAMES_ORIG=()   # 存放用户原始输入的 base 列表（用于 control 中 Depends 等）
 ADDONS=()           # 存放用户显式指定的 addons 包名
 SELECTED_ADDONS=()  # 存放本次转换要写入应用 info_layer_addons 的 addons
+HOST_BINS=()        # 要生成 entries/bin/<name> 的主机命令
+AUTO_HOST_BINS=0    # 是否从 desktop 自动推断主机命令
+NO_HOST_BINS=0      # 显式关闭主机命令
 DEB_PATH=""
 PKGNAME=""
 VERSION=""
 MANUAL_MODE=false
+
+# 主机命令名：不允许路径分隔符/通配符/以点开头，避免生成到 entries/bin 之外
+host_bin_name_valid() {
+    case "$1" in
+        '' | .* | *[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# 支持逗号分隔和重复的 --host-bin；重复命令只加一次
+add_host_bin() {
+    local raw="$1" name existing found
+    [ -n "$raw" ] || return 1
+    local IFS=','
+    for name in $raw; do
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        host_bin_name_valid "$name" || return 1
+        found=0
+        for existing in "${HOST_BINS[@]}"; do
+            [ "$existing" = "$name" ] && { found=1; break; }
+        done
+        [ "$found" = 0 ] && HOST_BINS+=("$name")
+    done
+    return 0
+}
 
 # 简单参数解析（顺序敏感）
 while [ $# -gt 0 ]; do
@@ -95,6 +131,34 @@ while [ $# -gt 0 ]; do
             VERSION="$2"
             shift 2
             ;;
+        --host-bin)
+            if [ -z "$2" ]; then
+                log.error "--host-bin 后需要跟命令名"
+                usage
+                exit 1
+            fi
+            if [ "$2" = "auto" ]; then
+                AUTO_HOST_BINS=1
+            elif ! add_host_bin "$2"; then
+                log.error "无效的 --host-bin 命令名: $2"
+                log.error "命令名只能包含字母、数字、点、下划线、加号、减号，且不能以点开头"
+                exit 1
+            fi
+            shift 2
+            ;;
+        --host-bin=*)
+            if [ "${1#*=}" = "auto" ]; then
+                AUTO_HOST_BINS=1
+            elif ! add_host_bin "${1#*=}"; then
+                log.error "无效的 --host-bin 命令名: ${1#*=}"
+                exit 1
+            fi
+            shift
+            ;;
+        --no-host-bin)
+            NO_HOST_BINS=1
+            shift
+            ;;
         --manual)
             MANUAL_MODE=true
             shift
@@ -135,6 +199,15 @@ else
     fi
 fi
 
+# 自动转换默认从 desktop 推断；显式 --host-bin 时只用指定命令；
+# --no-host-bin 关闭推断（手动模式同时跳过询问）。
+if [ "$NO_HOST_BINS" = 1 ]; then
+    HOST_BINS=()
+    AUTO_HOST_BINS=0
+elif [ ${#HOST_BINS[@]} -eq 0 ] && [ "$MANUAL_MODE" = false ]; then
+    AUTO_HOST_BINS=1
+fi
+
 # 如果传入了 DEB_PATH，检查文件是否存在
 if [ -n "$DEB_PATH" ] && [ ! -f "$DEB_PATH" ]; then
     log.error "错误：DEB文件不存在: $DEB_PATH"
@@ -154,9 +227,14 @@ else
 fi
 
 # 1. 创建临时工作目录
-CRAFT_DIR="$HOME/apm-craft-$$"
+CRAFT_ROOT="${APM_CONVERT_CRAFT_ROOT:-$HOME}"
+CRAFT_DIR="$CRAFT_ROOT/apm-craft-$$"
 log.info "创建临时工作目录: $CRAFT_DIR"
-mkdir -p "$CRAFT_DIR"/{core,work,mergedir,modified_deb,extract,new-pkg}
+if ! mkdir -p "$CRAFT_DIR"/{core,work,mergedir,modified_deb,extract,new-pkg}; then
+    log.error "无法创建工作目录: $CRAFT_DIR"
+    log.error "可用 APM_CONVERT_CRAFT_ROOT=<有空间的目录> 指定父目录"
+    exit 1
+fi
 export CRAFT_DIR
 
 # 检查是否已挂载，避免重复挂载
@@ -711,6 +789,96 @@ process_desktop_file() {
     fi
 }
 
+# 从主 desktop 的 Exec= 推断主机命令：
+#   Exec=apm run steam /usr/bin/steam %U  -> steam
+#   Exec=/usr/bin/steam %U                -> steam
+# 只接受与包名完全相同的命令，避免把 wps 的 pdf/et/wpp 等辅助入口都装到主机；
+# 其它情况请用 --host-bin 明确指定。
+infer_host_bins_from_desktop() {
+    local dir="$PKG_BUILD_DIR/var/lib/apm/$NEW_PKGNAME/entries/applications"
+    [ -d "$dir" ] || return 0
+    local f line cmd name
+    local -a argv=()
+    while IFS= read -r -d '' f; do
+        grep -qi '^NoDisplay=true' "$f" && continue
+        grep -qi '^Hidden=true' "$f" && continue
+        line="$(awk '
+            BEGIN { in_main = 0 }
+            /^\[Desktop Entry\][[:space:]]*$/ { in_main = 1; next }
+            /^\[/ { in_main = 0 }
+            in_main && /^Exec[[:space:]]*=/ {
+                sub(/^Exec[[:space:]]*=[[:space:]]*/, "")
+                print
+                exit
+            }
+        ' "$f")"
+        [ -n "$line" ] || continue
+        # 去掉 %U/%f/%i 等 field code；%% 还原成 %
+        line="$(printf '%s\n' "$line" | sed -E 's/%[fFuUdDnNickvm]//g; s/%%/%/g')"
+        argv=()
+        read -r -a argv <<< "$line"
+        [ ${#argv[@]} -gt 0 ] || continue
+        if [ "${argv[0]}" = "apm" ] && [ "${argv[1]:-}" = "run" ] && [ ${#argv[@]} -ge 4 ]; then
+            cmd="${argv[3]}"
+        else
+            cmd="${argv[0]}"
+        fi
+        cmd="${cmd#\"}"; cmd="${cmd%\"}"
+        cmd="${cmd#\'}"; cmd="${cmd%\'}"
+        case "$cmd" in
+            '' | apm | env | sh | bash | python* | flatpak | bwrap | -* | *=*) continue ;;
+        esac
+        name="$(basename -- "$cmd")"
+        [ "$name" = "$NEW_PKGNAME" ] || continue
+        add_host_bin "$name" || continue
+        log.info "从 desktop 自动识别主机命令: $name"
+    done < <(find "$dir" -type f -name '*.desktop' -print0 2>/dev/null)
+}
+
+# 手动转换时询问是否生成主机命令；自动转换默认从 desktop 推断
+interactive_choose_host_bins() {
+    [ "$MANUAL_MODE" = true ] || return 0
+    [ ${#HOST_BINS[@]} -gt 0 ] && return 0
+    local answer names
+    read -r -p "是否为该应用创建主机命令（/usr/local/bin/<命令名>）？[y/N]: " answer || true
+    case "$answer" in
+        [Yy]*) ;;
+        *) return 0 ;;
+    esac
+    read -r -p "命令名（多个用逗号分隔，默认 ${NEW_PKGNAME}）: " names || true
+    [ -n "$names" ] || names="$NEW_PKGNAME"
+    if ! add_host_bin "$names"; then
+        log.warn "命令名无效，已跳过主机命令创建"
+    fi
+}
+
+# 在包内生成 entries/bin/<name>；安装后由 amber-pm-desktop-fix 链接到 /usr/local/bin
+create_host_bins() {
+    [ ${#HOST_BINS[@]} -gt 0 ] || return 0
+    local bin_dir="$PKG_BUILD_DIR/var/lib/apm/$NEW_PKGNAME/entries/bin"
+    local name path
+    if ! mkdir -p "$bin_dir"; then
+        log.error "无法创建 entries/bin 目录: $bin_dir"
+        return 1
+    fi
+    for name in "${HOST_BINS[@]}"; do
+        path="$bin_dir/$name"
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            log.warn "entries/bin/$name 已存在，保留原文件"
+            chmod 0755 "$path" 2>/dev/null || true
+            continue
+        fi
+        cat > "$path" <<EOF
+#!/bin/sh
+# Generated by amber-pm-convert: host command for $NEW_PKGNAME
+exec apm launch '$NEW_PKGNAME' "\$@"
+EOF
+        chmod 0755 "$path"
+        log.info "已创建主机命令: entries/bin/$name"
+    done
+    return 0
+}
+
 
 # 4. 如果有 DEB 文件，进行自动化的检查、解包与修改
 if [ -n "$DEB_PATH" ]; then
@@ -924,6 +1092,16 @@ fi
 if [ -z "$NEW_VERSION" ] || [[ "$NEW_VERSION" == "-apm" ]]; then
     read -r -p "请输入要创建的版本 (Version): " NEW_VERSION
 fi
+
+# 主机命令：自动模式默认从 desktop 推断；手动模式交互询问；--no-host-bin 全部关闭
+if [ "$NO_HOST_BINS" != 1 ]; then
+    if [ "$AUTO_HOST_BINS" = 1 ]; then
+        infer_host_bins_from_desktop
+    else
+        interactive_choose_host_bins
+    fi
+fi
+create_host_bins || exit 1
 
 # 创建 control 文件
 cat > "${PKG_BUILD_DIR}/DEBIAN/control" << EOF

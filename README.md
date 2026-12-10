@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.1.0~beta2
+APM - Amber Package Manager 2.1.0~beta3
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -262,7 +262,7 @@ module, and NUR/nixpkgs packaging notes.
 ## APM deb converter
 
 ```text
-Usage: amber-pm-convert --base <basename> [--base <basename> ...] [--addons <addon-name> ...] <deb path> [--pkgname <name>] [--version <version>]
+Usage: amber-pm-convert --base <basename> [--base <basename> ...] [--addons <addon-name> ...] <deb path> [--pkgname <name>] [--version <version>] [--host-bin <command>]
 
 Options:
   --base       Required. Base environment name; may be repeated.
@@ -270,14 +270,48 @@ Options:
   deb path     Required. The .deb file to convert.
   --pkgname    Optional. New package name (defaults to the original deb name).
   --version    Optional. New version (defaults to the original version + '-apm').
+  --host-bin   Optional. Generate entries/bin/<command>, linked to /usr/local/bin
+               after install. Comma-separate or repeat; auto = infer from desktop.
+  --no-host-bin  Do not generate host commands (automatic conversion infers by default).
 
 Examples:
   amber-pm-convert --base amber-pm-trixie /path/to/package.deb
   amber-pm-convert --base amber-pm-trixie --addons amber-pm-trixie-nvidia-addons /path/to/package.deb
   amber-pm-convert --base amber-pm-bookworm-spark-wine /path/to/package.deb --pkgname new-pkg --version 1.0.0
+  amber-pm-convert --base amber-pm-bookworm --host-bin steam /path/to/steam.deb
 
 Write base environments from top to bottom; the lowest base goes last.
 ```
+
+> **Low disk space on the conversion machine:** the work directory defaults to
+> `$HOME/apm-craft-<pid>`. Set `APM_CONVERT_CRAFT_ROOT=/www` to use
+> `/www/apm-craft-<pid>` instead; the script only removes that generated
+> directory, never `/www` itself. Do not point `CRAFT_DIR` directly at `/www`.
+
+### Host commands: `entries/bin`
+
+When an application needs a host command (for example `steam`), do not write
+`/usr/local/bin` from `postinst`. Ship the command inside the package:
+
+```text
+var/lib/apm/steam/entries/bin/steam
+```
+
+with:
+
+```bash
+#!/bin/sh
+exec apm launch steam "$@"
+```
+
+APM links `/usr/local/bin/steam` to that file after install/upgrade. The package
+still only writes its own directory and needs no `--force-outside-paths`. See
+[docs/entries-bin.md](docs/entries-bin.md) for the full specification.
+
+Automatic conversion infers the command from the main desktop's `Exec=` when the
+executable basename equals the package name (for example package `steam`, command
+`steam`). For packages such as `wps-office` (command `wps`) or `linuxqq` (command
+`qq`), pass `--host-bin wps` / `--host-bin qq`. `--no-host-bin` disables inference.
 
 ## APM addons maker
 

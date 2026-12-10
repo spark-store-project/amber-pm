@@ -54,6 +54,7 @@ APM 使用 OverlayFS 来管理软件包的文件系统层级，从上到下的�
             └── eom
                 ├── entries
                 │   ├── applications
+                │   ├── bin
                 │   ├── doc
                 │   ├── glib-2.0
                 │   └── man
@@ -129,6 +130,11 @@ fi
 
 若无特殊需求，保持该内容即可，用于卸载时清理残留环境。
 
+> 原生 APM（2.0.0+）不执行 `postinst`/`postrm`。需要让应用在主机上提供命令
+> （如 `steam`）时，不要在 `postinst` 里写 `/usr/local/bin`，而是使用
+> `entries/bin/<命令名>`；安装后 APM 会自动链接到 `/usr/local/bin`。完整规范见
+> [docs/entries-bin.md](../docs/entries-bin.md)。
+
 ---
 
 ## /var/lib/apm 目录结构说明
@@ -152,6 +158,8 @@ fi
 * **entries/**
 
   * `applications/`：`.desktop` 文件
+  * `bin/`：主机命令包装脚本；安装后链接到 `/usr/local/bin/<命令名>`（见
+    [docs/entries-bin.md](../docs/entries-bin.md)）
   * `doc/`：文档
   * `glib-2.0/`：GLib 相关文件
   * `man/`：手册页
@@ -460,4 +468,3 @@ dpkg-deb --build 软件包目录 输出目录
 
 APM 的打包工具与转换器会自动处理绝大多数复杂操作。
 手动打包与 `info_env` 主要用于 **特殊运行环境、深度定制或调试用途**。
-

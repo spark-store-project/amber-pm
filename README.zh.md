@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.1.0~beta2
+APM - Amber Package Manager 2.1.0~beta3
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -198,7 +198,7 @@ NixOS 本地构建、安装、module 使用以及 NUR/nixpkgs 打包复用说明
 ## APM Deb 包全自动转换器使用方法
 
 ```
-用法: amber-pm-convert --base <basename> [--base <basename> ...] [--addons <addon-name> ...] <deb文件路径> [--pkgname <包名>] [--version <版本号>]
+用法: amber-pm-convert --base <basename> [--base <basename> ...] [--addons <addon-name> ...] <deb文件路径> [--pkgname <包名>] [--version <版本号>] [--host-bin <命令名>]
 
 参数说明:
   --basename   必填参数，指定基础环境名称，可多次使用指定多个基础环境
@@ -206,15 +206,47 @@ NixOS 本地构建、安装、module 使用以及 NUR/nixpkgs 打包复用说明
   deb文件路径   必填参数，要转换的 Deb 文件路径
   --pkgname    可选参数，指定新包的包名（默认使用原 Deb 包名）
   --version    可选参数，指定新包的版本号（默认在原版本后追加'-apm'）
+  --host-bin   可选参数，生成 entries/bin/<命令名>，安装后链接到 /usr/local/bin；
+               多个用逗号分隔或重复指定；auto=从 desktop 的 Exec 推断
+  --no-host-bin 不自动生成主机命令（自动转换默认会尝试从 desktop 推断）
 
 示例:
   amber-pm-convert --base amber-pm-trixie /path/to/package.deb
   amber-pm-convert --base amber-pm-trixie --addons amber-pm-trixie-nvidia-addons /path/to/package.deb
   amber-pm-convert --base amber-pm-bookworm-spark-wine /path/to/package.deb --pkgname new-pkg --version 1.0.0
+  amber-pm-convert --base amber-pm-bookworm --host-bin steam /path/to/steam.deb
 
 最下层的 base 在最后，从上到下写 base
 
 ```
+
+> **转换机磁盘空间不足时**：工作目录默认在 `$HOME/apm-craft-<pid>`。可以设置
+> `APM_CONVERT_CRAFT_ROOT=/www`，让工作目录变成 `/www/apm-craft-<pid>`；脚本只会
+> 清理这个自动生成的目录，不会动 `/www` 本身。不要直接把 `CRAFT_DIR` 指到 `/www`。
+
+### 主机命令 `entries/bin`
+
+需要让应用在主机上提供一个命令（例如 `steam`）时，不要在 `postinst` 里写
+`/usr/local/bin`，而是在包内放 `entries/bin/<命令名>`：
+
+```text
+var/lib/apm/steam/entries/bin/steam
+```
+
+内容：
+
+```bash
+#!/bin/sh
+exec apm launch steam "$@"
+```
+
+APM 安装/升级后会把 `/usr/local/bin/steam` 链接到这个文件；包本身仍然只写
+自己的目录，不需要 `--force-outside-paths`。完整规范见
+[docs/entries-bin.md](docs/entries-bin.md)。
+
+自动转换默认会读取主 desktop 的 `Exec=`：包名与可执行文件 basename 相同
+（如包 `steam`、命令 `steam`）时自动生成；`wps`/`qq` 这类包名与命令名不一致的
+情况，用 `--host-bin wps` / `--host-bin qq` 明确指定。`--no-host-bin` 可完全关闭。
 
 ## APM Addons 包创建工具
 

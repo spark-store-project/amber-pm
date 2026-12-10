@@ -54,6 +54,9 @@ assert_file() {
 assert_no_file() {
     if [ -e "$1" ]; then fail "$2（文件仍存在: $1）"; else pass; fi
 }
+assert_no_link() {
+    if [ -L "$1" ]; then fail "$2（链接仍存在: $1）"; else pass; fi
+}
 
 # ---------------------------------------------------------------------------
 # host-spawn lifecycle regression: the transient systemd scope must not kill a
@@ -882,6 +885,59 @@ assert_eq "convert 仍为 Exec 添加 apm run 前缀" \
     "apm run linuxqq /opt/QQ/qq %U" \
     "$(sed -n 's/^Exec=//p' "$CONVWORK/extract/usr/share/applications/qq.desktop" | head -n 1)"
 
+# entries/bin：转换器生成的主机命令包装脚本
+hostbin_fns="$WORK/hostbin-fns.sh"
+{
+    awk '/^host_bin_name_valid\(\)/{p=1} /^# 简单参数解析/{p=0} p' \
+        "$REPO_ROOT/src/usr/bin/amber-pm-convert"
+    awk '/^infer_host_bins_from_desktop\(\)/{p=1} /^# 4\. 如果有 DEB/{p=0} p' \
+        "$REPO_ROOT/src/usr/bin/amber-pm-convert"
+} > "$hostbin_fns"
+HOSTBIN_ROOT="$WORK/hostbin-pkg"
+rm -rf "$HOSTBIN_ROOT"
+mkdir -p "$HOSTBIN_ROOT/var/lib/apm/steam/entries/applications"
+cat > "$HOSTBIN_ROOT/var/lib/apm/steam/entries/applications/steam.desktop" <<'EOF'
+[Desktop Entry]
+Name=Steam
+Exec=/usr/bin/steam %U
+EOF
+cat > "$HOSTBIN_ROOT/var/lib/apm/steam/entries/applications/helper.desktop" <<'EOF'
+[Desktop Entry]
+Name=Steam Helper
+Exec=apm run steam /usr/bin/steam-helper %U
+EOF
+(
+    . "$hostbin_fns"
+    HOST_BINS=()
+    log.info() { :; }
+    log.warn() { :; }
+    log.error() { :; }
+    PKG_BUILD_DIR="$HOSTBIN_ROOT"
+    NEW_PKGNAME=steam
+    infer_host_bins_from_desktop
+    printf '%s\n' "${HOST_BINS[@]}" > "$WORK/hostbin-inferred"
+    add_host_bin "steam,steamlink" || exit 1
+    create_host_bins || exit 1
+)
+assert_eq "convert 从 desktop Exec 推断主机命令" "steam" \
+    "$(cat "$WORK/hostbin-inferred")"
+assert_file "$HOSTBIN_ROOT/var/lib/apm/steam/entries/bin/steam" \
+    "convert 生成 entries/bin/steam"
+assert_file "$HOSTBIN_ROOT/var/lib/apm/steam/entries/bin/steamlink" \
+    "convert 支持逗号分隔的 --host-bin"
+assert_eq "convert 主机命令调用 apm launch" \
+    "exec apm launch 'steam' \"\$@\"" \
+    "$(grep '^exec apm launch' "$HOSTBIN_ROOT/var/lib/apm/steam/entries/bin/steam")"
+if (
+    . "$hostbin_fns"
+    HOST_BINS=()
+    ! add_host_bin "bad/name"
+); then
+    pass
+else
+    fail "convert 应拒绝带斜杠的 --host-bin 命令名"
+fi
+
 # desktop-fix 要能修复 2.0.2 已经装坏的路径，且不动正确路径/系统图标。
 FIXROOT="$WORK/desktop-fix"
 rm -rf "$FIXROOT"
@@ -907,10 +963,35 @@ cat > "$FAKE_APM/fake-app/entries/applications/host.desktop" <<'EOF'
 Name=Host
 Icon=/usr/share/icons/hicolor/512x512/apps/qq.png
 EOF
+# 模拟旧 KDE 分支留下的 applications/apm 子目录链接，以及一个用户自己的文件
+mkdir -p "$FIXROOT/apps/apm"
+ln -s "$FAKE_APM/fake-app/entries/applications/broken.desktop" \
+    "$FIXROOT/apps/apm/old-kde.desktop"
+printf 'user file\n' > "$FIXROOT/apps/apm/user.desktop"
+# entries/bin 会链接到主机 /usr/local/bin（测试里用 HOST_BIN_DIR 替代）
+mkdir -p "$FAKE_APM/fake-app/entries/bin" "$FIXROOT/bin"
+cat > "$FAKE_APM/fake-app/entries/bin/fakecmd" <<'EOF'
+#!/bin/sh
+echo fake
+EOF
+chmod 0755 "$FAKE_APM/fake-app/entries/bin/fakecmd"
+ln -s "$FAKE_APM/missing/entries/bin/gone" "$FIXROOT/bin/gone"
 for _pass in 1 2; do
     APM_STATE_DIR="$FAKE_APM" APP_TARGET_DIR="$FIXROOT/apps" ICON_TARGET_DIR="$FIXROOT/icons" \
+        HOST_BIN_DIR="$FIXROOT/bin" \
         bash "$REPO_ROOT/src/usr/bin/amber-pm-desktop-fix" >/dev/null 2>&1 || true
 done
+assert_no_file "$FIXROOT/apps/apm/old-kde.desktop" \
+    "desktop-fix 迁移旧 KDE apm 子目录里的 APM 链接"
+assert_file "$FIXROOT/apps/apm/user.desktop" \
+    "desktop-fix 不删除 apm 子目录里的非 APM 文件"
+assert_file "$FIXROOT/bin/fakecmd" \
+    "desktop-fix 把 entries/bin 链接到主机命令目录"
+assert_eq "desktop-fix 主机命令指向包内脚本" \
+    "$(realpath "$FAKE_APM/fake-app/entries/bin/fakecmd")" \
+    "$(readlink -f "$FIXROOT/bin/fakecmd")"
+assert_no_link "$FIXROOT/bin/gone" \
+    "desktop-fix 清理失效的主机命令链接"
 assert_eq "desktop-fix 修复 files/core 缺斜杠的 Icon" \
     "Icon=/var/lib/apm/fake-app/files/core/usr/share/icons/hicolor/512x512/apps/qq.png" \
     "$(grep '^Icon=' "$FAKE_APM/fake-app/entries/applications/broken.desktop")"

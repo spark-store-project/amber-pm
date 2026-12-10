@@ -5,8 +5,9 @@
 # 2.0.0 起 APM 包直接安装在宿主 /var/lib/apm/<包名>/，不再有管理环境。
 # 本脚本把每个包 entries/ 下的桌面文件与图标链接到桌面环境能找到的目录：
 #   * 麒麟系统: /usr/share/{applications,icons}
-#   * KDE:      /usr/local/share/applications/apm
-#   * 其他:     /usr/local/share/applications
+#   * 其他:     /usr/local/share/{applications,icons}
+# 不再按“是否安装 KDE”走特殊目录：KDE 子目录会和 dstore-patch 的
+# /usr/share/applications 产生不同的 desktop ID，导致 GNOME/KDE 出现两个图标。
 # 同时清理旧版本（管理环境路径）留下的失效链接，并修复 2.0.2 版
 # amber-pm-convert 写坏的 Icon 绝对路径。
 # =============================================================================
@@ -14,31 +15,14 @@
 APM_STATE_DIR="${APM_STATE_DIR:-/var/lib/apm}"
 APM_STATE_DIR="${APM_STATE_DIR%/}"
 
-is_kde_plasma() {
-    if [ -f /usr/share/xsessions/plasma.desktop ] ||
-        [ -f /usr/share/xsessions/plasma-xorg.desktop ] ||
-        [ -f /usr/share/xsessions/plasma-wayland.desktop ] ||
-        [ -f /usr/local/share/xsessions/plasma.desktop ] ||
-        [ -f /usr/local/share/xsessions/plasma-xorg.desktop ] ||
-        [ -f /usr/local/share/xsessions/plasma-wayland.desktop ] ||
-        command -v startplasma-x11 >/dev/null 2>&1 ||
-        command -v startplasma-wayland >/dev/null 2>&1 ||
-        command -v plasmashell >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
 if grep -q "Kylin" /etc/os-release 2>/dev/null; then
     APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/share/applications}"
     ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/share/icons}"
-elif is_kde_plasma; then
-    APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/local/share/applications/apm}"
-    ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/local/share/icons}"
 else
     APP_TARGET_DIR="${APP_TARGET_DIR:-/usr/local/share/applications}"
     ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/local/share/icons}"
 fi
+HOST_BIN_DIR="${HOST_BIN_DIR:-/usr/local/bin}"
 
 ensure_dir() {
     local dir="$1"
@@ -66,6 +50,51 @@ _link_applications() { # 源目录 目标目录
     done < <(find "$src" -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null)
 }
 
+# 把包内 entries/bin/<命令> 链接到主机的 /usr/local/bin；不复制、不执行包脚本。
+# 已存在的非 APM 文件/链接不覆盖；同一个命令被另一个 APM 包占用时也不抢占。
+_link_host_bins() { # 源目录 包名
+    local src="$1" pkg="$2" f name target resolved cur
+    [ -d "$src" ] || return 0
+    ensure_dir "$HOST_BIN_DIR" || return 0
+    while IFS= read -r -d '' f; do
+        name="$(basename -- "$f")"
+        case "$name" in '' | .* | */*) continue ;; esac
+        [ -x "$f" ] || continue
+        target="$HOST_BIN_DIR/$name"
+        resolved="$(realpath -- "$f")"
+        if [ -L "$target" ]; then
+            # 包被删/改名留下的断链由本次安装接管
+            if [ ! -e "$target" ]; then
+                ln -sfn "$resolved" "$target" 2>/dev/null || true
+                continue
+            fi
+            cur="$(readlink -f -- "$target" 2>/dev/null || true)"
+            [ "$cur" = "$resolved" ] && continue
+            # 只接管本包自己的旧链接；别的包或用户链接保持不动
+            case "$cur" in
+                "$APM_STATE_DIR/$pkg"/*) ln -sfn "$resolved" "$target" ;;
+            esac
+            continue
+        fi
+        [ -e "$target" ] && continue
+        ln -sfn "$resolved" "$target" 2>/dev/null || true
+    done < <(find "$src" -maxdepth 1 -type f -print0 2>/dev/null)
+}
+
+# 清理包被删除/改名后留下的主机命令断链（只处理指向 APM 包目录的链接）
+_cleanup_stale_host_bins() {
+    local f target
+    for f in "$HOST_BIN_DIR"/*; do
+        [ -L "$f" ] || continue
+        target="$(readlink -- "$f" 2>/dev/null)" || continue
+        case "$target" in
+            "$APM_STATE_DIR"/* | /var/lib/apm/* | *"/var/lib/apm/"*) ;;
+            *) continue ;;
+        esac
+        [ -e "$f" ] || rm -f -- "$f"
+    done
+}
+
 # 清理指向旧管理环境的失效链接（只动 /var/lib/apm 相关的）
 _cleanup_stale_links() {
     local f target
@@ -82,8 +111,56 @@ _cleanup_stale_links() {
     done
 }
 
+# 某个 .desktop 链接是否指向 APM 的包目录（用于迁移旧链接，避免删到用户链接）
+_apm_desktop_link_is_ours() { # 链接路径
+    local link="$1" target
+    [ -L "$link" ] || return 1
+    target="$(readlink -- "$link" 2>/dev/null)" || return 1
+    case "$target" in
+        "$APM_STATE_DIR"/* | /var/lib/apm/* | *"/var/lib/apm/"*) return 0 ;;
+    esac
+    # dstore-patch 产生的是相对链接，解析后再判断一次
+    target="$(realpath -m -- "$link" 2>/dev/null)" || return 1
+    case "$target" in
+        "$APM_STATE_DIR"/* | /var/lib/apm/*) return 0 ;;
+    esac
+    return 1
+}
+
+# 迁移旧版本的桌面链接：
+#   * 旧 KDE 分支的 /usr/local/share/applications/apm/*.desktop；
+#   * 非 Kylin 旧 dstore-patch 的 /usr/share/applications/*.desktop。
+# 只删除指向 APM 包目录的符号链接，普通文件/用户自己的链接不动。
+# 测试/自定义 APP_TARGET_DIR 时只清理目标目录下的 apm 子目录，不碰真实系统目录。
+_cleanup_legacy_links() {
+    local d f legacy_share="" legacy_kde="/usr/local/share/applications/apm"
+    case "$APP_TARGET_DIR" in
+        /usr/local/share/applications) legacy_share="/usr/share/applications" ;;
+        /usr/share/applications) ;;
+        *) legacy_kde="$APP_TARGET_DIR/apm" ;;
+    esac
+
+    d="$legacy_kde"
+    if [ -d "$d" ]; then
+        for f in "$d"/*.desktop; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            _apm_desktop_link_is_ours "$f" && rm -f -- "$f"
+        done
+        rmdir -- "$d" 2>/dev/null || true
+    fi
+
+    if [ -n "$legacy_share" ]; then
+        for f in "$legacy_share"/*.desktop; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            _apm_desktop_link_is_ours "$f" && rm -f -- "$f"
+        done
+    fi
+}
+
 ensure_dir "$APP_TARGET_DIR"
 ensure_dir "$ICON_TARGET_DIR"
+# 先迁移旧链接，再建立新链接，避免升级后旧 KDE 子目录/旧 /usr/share 链接残留
+_cleanup_legacy_links
 
 # APM's host integration data directory. XDG_DATA_DIRS points here via
 # /etc/profile.d/apm.sh, /etc/X11/Xsession.d/20apm and the systemd user
@@ -178,8 +255,10 @@ for pkgdir in "$APM_STATE_DIR"/*/; do
     [ -d "$pkgdir/entries" ] || continue
     _link_applications "$pkgdir/entries/applications" "$APP_TARGET_DIR"
     _link_icons "$pkgdir/entries/icons" "$ICON_TARGET_DIR"
+    _link_host_bins "$pkgdir/entries/bin" "$pkg"
 done
 
+_cleanup_stale_host_bins
 _cleanup_stale_links
 
 if command -v update-desktop-database >/dev/null 2>&1; then

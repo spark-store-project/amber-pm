@@ -16,6 +16,16 @@ enumAppInfoList() {
     done
     echo "${appInfoList[@]}"
 }
+
+# 桌面文件统一放到宿主 XDG 数据目录：Kylin 沿用 /usr/share（DDE 的旧约定），
+# 其它发行版统一 /usr/local/share/applications，和 amber-pm-desktop-fix 保持
+# 同一个 desktop ID，避免 GNOME/KDE 出现两个图标。
+if grep -q "Kylin" /etc/os-release 2>/dev/null; then
+    APM_APP_TARGET_DIR="/usr/share/applications"
+else
+    APM_APP_TARGET_DIR="/usr/local/share/applications"
+fi
+
 linkDir() {
     ensureTargetDir() {
         targetFile=$1
@@ -60,6 +70,8 @@ linkApp() {
             linkDir "$folder" "/usr/share/polkit-1"
         elif [ "$folder" = "$appEntriesDir/fonts/conf" ]; then
             linkDir "$folder" "/etc/fonts/conf.d"
+        elif [ "$folder" = "$appEntriesDir/applications" ]; then
+            linkDir "$folder" "$APM_APP_TARGET_DIR"
         else
             linkDir "$folder" "$sysShareDir/${folder##*/}"
         fi

@@ -64,6 +64,7 @@ apm clean
 
 ```text
 /var/lib/apm/<包名>/                    软件包本体（files/core、entries、info 等）
+/var/lib/apm/<包名>/entries/bin/<命令>   主机命令；安装后链接到 /usr/local/bin
 /var/lib/apm/apm-conf/db/<包名>/status  安装状态（版本/依赖/Auto/Held/来源/SHA256）
 /var/lib/apm/apm-conf/db/<包名>/files.list 安装的文件清单（绝对路径，一行一个）
 /var/lib/apm/apm-conf/lists/            仓库索引、aptss 服务配置缓存
@@ -240,6 +241,11 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
    再通过 bwrap 进入环境执行命令。
 3. **集成**：安装/卸载后执行触发动作（`amber-pm-dstore-patch`、`amber-pm-desktop-fix`、
    NVIDIA 配置、mime 数据库更新），对应旧版 apm 仓库包的 dpkg trigger。
+   桌面文件非 Kylin 统一链接到 `/usr/local/share/applications`，Kylin 用
+   `/usr/share/applications`；两个脚本使用同一个目标目录，避免同一个应用出现
+   两个 desktop ID。`amber-pm-desktop-fix` 会迁移旧版 KDE 的
+   `/usr/local/share/applications/apm` 链接和旧版 `dstore-patch` 的
+   `/usr/share/applications` 链接，只删除指向 APM 包目录的符号链接。
 
 ## 8. 故障排除
 
@@ -268,6 +274,12 @@ apm policy <包>                      # 已安装/候选版本
 - 应用包：使用 `amber-pm-convert` 生成，desktop 的 `Exec`/`TryExec` 需要加
   `apm run <包名>` 前缀；`Icon` 使用宿主绝对路径
   `/var/lib/apm/<包名>/files/core/...`。
+- 主机命令：包内放 `entries/bin/<命令名>`（可执行文件，推荐
+  `exec apm launch <包名> "$@"`），安装后由 `amber-pm-desktop-fix` 链接到
+  `/usr/local/bin/<命令名>`；不要用 `postinst` 写主机路径。转换时手动模式会询问，
+  自动模式默认从主 desktop 的 `Exec=` 推断（basename 必须等于包名）；包名与命令
+  不同（如 `wps-office` → `wps`）时用 `--host-bin <命令名>`，`--no-host-bin` 关闭。
+  完整规范见 `docs/entries-bin.md`。
 - 原生包管理实现位于 `src/usr/libexec/apm/`：
   `apm-lib.sh`（基础）、`apm-repo.sh`（仓库/aptss 兼容）、`apm-deb.sh`（deb 解析与
   路径安全）、`apm-db.sh`（数据库）、`apm-install.sh`（安装/卸载/升级）、
