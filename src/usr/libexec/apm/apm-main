@@ -110,7 +110,7 @@ Usage:
   install 选项:
     --force-outside-paths  允许包写入自身目录之外（高风险，默认拒绝）
 
-  amber / xmp360 / bronya  彩蛋功能
+  amber / xmp360 / bronya / snowflake  彩蛋功能
 
   -h, --help        显示此帮助
   --help-all        显示完整帮助
@@ -173,7 +173,7 @@ Advanced commands:
   install options:
     --force-outside-paths   Allow writing outside the package directory (risky; refused by default)
 
-  amber / xmp360 / bronya   Easter eggs
+  amber / xmp360 / bronya / snowflake   Easter eggs
 
   -h, --help        Show this help
   --help-all        Show full help
@@ -1097,6 +1097,10 @@ MOO
     bronya)
         source "$_apm_lib_dir/apm-eggs"
         bronya_egg
+        ;;
+    snowflake)
+        source "$_apm_lib_dir/apm-eggs"
+        snowflake_egg
         ;;
     *)
         show_help

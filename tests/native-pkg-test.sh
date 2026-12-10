@@ -1022,6 +1022,11 @@ assert_contains "--help-all 包含 autoremove" "$all_help" "autoremove"
 assert_contains "--help-all 包含 ssinstall" "$all_help" "ssinstall"
 assert_contains "--help-all 包含 ssaudit" "$all_help" "ssaudit"
 assert_contains "--help-all 包含彩蛋" "$all_help" "彩蛋"
+assert_contains "--help-all 列出 snowflake 彩蛋" "$all_help" "snowflake"
+snowflake_out="$(run_apm snowflake)"
+assert_contains "snowflake 彩蛋输出留言" "$snowflake_out" "看，雪花！Do u wanna build a snowman~"
+assert_contains "snowflake 彩蛋致谢 NixOS 适配者" "$snowflake_out" "SunnyPai"
+assert_not_contains "重定向 snowflake 输出时不带颜色转义" "$snowflake_out" $'\033['
 assert_eq "直接运行 apm 等价于 --help" "$help_out" "$(run_apm)"
 
 # 进度条隐藏光标后，正常收尾和 Ctrl+C/异常退出都必须把光标显示回来

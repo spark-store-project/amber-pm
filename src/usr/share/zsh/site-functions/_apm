@@ -65,6 +65,7 @@ commands=(
     'amber:彩蛋功能'
     'xmp360:彩蛋功能'
     'bronya:彩蛋功能'
+    'snowflake:彩蛋功能'
     'help:显示帮助信息'
 )
 
@@ -134,7 +135,7 @@ case $cmd in
             _files
         fi
         ;;
-    search | list | update | upgrade | full-upgrade | clean | migrate | debug | help | amber | xmp360 | bronya)
+    search | list | update | upgrade | full-upgrade | clean | migrate | debug | help | amber | xmp360 | bronya | snowflake)
         ;;
     *)
         _files

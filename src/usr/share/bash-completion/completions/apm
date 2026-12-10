@@ -37,7 +37,7 @@ _apm()
     local cur prev words cword
     _init_completion || return
 
-    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends download clean migrate debug launch run sandbox-run bwrap-run ssinstall ssaudit amber xmp360 bronya help"
+    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends download clean migrate debug launch run sandbox-run bwrap-run ssinstall ssaudit amber xmp360 bronya snowflake help"
 
     if [ "$cword" -eq 0 ] || [ "$cword" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
