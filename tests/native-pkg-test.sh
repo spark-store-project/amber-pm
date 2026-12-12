@@ -1342,5 +1342,13 @@ PATH="$UA_WORK/bin:$PATH" UA_ARGS_FILE="$UA_WORK/args" APM_VERSION=9.9.9 \
 assert_contains "索引/配置下载带 apm 版本 UA" "$(cat "$UA_WORK/args")" "--user-agent"
 assert_contains "索引/配置下载 UA 为 apm/9.9.9" "$(cat "$UA_WORK/args")" "apm/9.9.9"
 
+# 18.7 下载失败原因：errorMessage 为空时从 aria2 日志兜底，不再只显示"未知错误"
+A2_LOG="$WORK/aria2.log"
+printf '12/12 10:00:00 [NOTICE] ok\n12/12 10:00:01 [ERROR] CUID#7 - Download aborted. URI=http://host/x.deb\n' > "$A2_LOG"
+reason="$(bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; _apm_dl_reason "" "" "$2"' _ "$REPO_ROOT" "$A2_LOG")"
+assert_contains "失败原因回退到 aria2 日志" "$reason" "Download aborted"
+reason="$(bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; _apm_dl_reason "超时。" "" "$2"' _ "$REPO_ROOT" "$A2_LOG")"
+assert_eq "已有 errorMessage 时原样保留" "超时。" "$reason"
+
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

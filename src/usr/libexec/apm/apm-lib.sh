@@ -864,6 +864,27 @@ _apm_json_field() { # json field
     printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\([^"]*\)".*/\1/p'
 }
 
+# 下载失败原因：优先用 aria2 返回的 errorMessage；它为空时（aria2 只给 errorCode 的
+# 情况很常见）退到 aria2 自己的日志——只有 --log 里才会记下"某个 URI 失败/errorCode"，
+# 最后才用守护进程的 stderr。取不到就返回非 0，交给调用方显示"未知错误"。
+_apm_dl_reason() { # 已有原因 daemon日志 aria2日志
+    local have="${1:-}" logf="${2:-}" a2log="${3:-}" line=""
+    [ -n "$have" ] && { printf '%s' "$have"; return 0; }
+    if [ -n "$a2log" ] && [ -s "$a2log" ]; then
+        line="$(awk '/\[(ERROR|WARN)\]/ { l = $0 } END { if (l != "") print l }' "$a2log" 2>/dev/null)"
+        [ -n "$line" ] || line="$(tail -n 1 "$a2log" 2>/dev/null)"
+        case "$line" in
+            *'] '*) line="${line#*] }" ;;
+        esac
+        [ -n "$line" ] && { printf '%s' "$line"; return 0; }
+    fi
+    if [ -n "$logf" ] && [ "$logf" != "/dev/null" ] && [ -s "$logf" ]; then
+        line="$(tail -n 2 "$logf" 2>/dev/null | tr '\n' ' ')"
+        [ -n "$line" ] && { printf '%s' "$line"; return 0; }
+    fi
+    return 1
+}
+
 # 直接把 JSON 请求体发到 aria2（system.multicall 用；token 在每个子调用里）
 _apm_aria2_rpc_raw() { # port 请求体
     local port="$1" body="$2"
@@ -1060,6 +1081,12 @@ apm_download_one() { # url dest [label] [total]
         fi
 
         if [ "$rpc_ok" != "1" ] || [ -z "$gid" ]; then
+            # 失败原因：addUri 失败时看返回体，RPC 没起来时看 aria2/守护进程日志。
+            # 必须在删日志之前取，否则日志已经删了，只能报"未知错误"。
+            if [ -z "$err" ] && [ "$rpc_ok" = "1" ]; then
+                err="$(_apm_json_field "$resp" message)"
+            fi
+            err="$(_apm_dl_reason "${err:-}" "$log" "${_APM_ARIA2_LOG:-}")"
             _apm_aria2_stop_rpc
             [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
             log.warn "$(apm_t "aria2 RPC 初始化失败，改用 curl 下载: ${err:-未知错误}" "aria2 RPC initialization failed; falling back to curl: ${err:-unknown error}")"
@@ -1112,6 +1139,14 @@ apm_download_one() { # url dest [label] [total]
                         break
                         ;;
                 esac
+                # waiting/paused 的任务还没开始下载，字节数与速度本来就是 0，
+                # 不能按"没有下载数据"处理，否则会把排队中的任务误判成源不可用
+                if [ "$status" != "active" ]; then
+                    _apm_scan_aria2_log "$_APM_ARIA2_LOG"
+                    kill -0 "$_APM_RPC_PID" 2>/dev/null || break
+                    sleep 0.2
+                    continue
+                fi
                 # 长时间没有速度：多半是源连不上，提示出来方便排查服务器
                 now_s="$(date +%s)"
                 case "${speed:-0}" in '' | *[!0-9]*) speed=0 ;; esac
@@ -1165,10 +1200,9 @@ apm_download_one() { # url dest [label] [total]
                 log.debug "aria2c 下载完成：源 ${num_servers:-$servers} 个，实际连接 ${conns:-$maxconn}"
                 return 0
             fi
-            # aria2 的 errorMessage（如"连接被拒绝"）比守护进程日志更有用，优先保留
-            if [ -z "$err" ] && [ -s "$log" ]; then
-                err="$(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
-            fi
+            # aria2 的 errorMessage（如"连接被拒绝"）比日志更有用，优先保留；
+            # 为空时退到 aria2 日志/守护进程日志，别让用户只看到"未知错误"
+            err="$(_apm_dl_reason "${err:-}" "$log" "${_APM_ARIA2_LOG:-}")"
             [ "$log" != "/dev/null" ] && rm -f -- "$log" "${log}.aria2"
             rm -f -- "${dest}.aria2"
             # 被信号打断（Ctrl+C）：绝不能再改用 curl 偷偷重下一遍
