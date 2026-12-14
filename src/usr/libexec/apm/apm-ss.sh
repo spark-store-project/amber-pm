@@ -18,6 +18,7 @@
 # 在仓库索引里按 deb 文件名找对应的 stanza
 apm_repo_stanza_by_filename() { # 文件名
     local base="$1"
+    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 0
     awk -v b="$base" 'BEGIN { RS = ""; FS = "\n" } {
         name = ""; fn = ""
         for (i = 1; i <= NF; i++) {
@@ -100,6 +101,11 @@ _apm_ss_verify_with_refresh() { # deb
     if result="$(apm_ss_verify_deb "$deb")"; then
         printf '%s\n' "$result"
         return 0
+    fi
+    # 离线模式不联网刷新，直接用现有索引的判断结果
+    if apm_offline; then
+        printf '%s\n' "$result"
+        return 1
     fi
     log.warn "$(apm_t "校验失败，正在刷新仓库索引后重试..." "Verification failed; refreshing the repository index and retrying...")"
     # apm_repo_update 失败时会 die，用子 shell 隔离，避免直接退出 ssinstall/ssaudit
@@ -199,6 +205,13 @@ apm_cmd_ssinstall() {
     apm_state_init
     apm_txn_recover
     apm_repo_ensure
+
+    # 离线模式（APM_NO_AUTO_UPDATE=1）且本地没有仓库索引：无法按星火仓库
+    # 校验本地包，也不能联网补齐索引，因此 ssinstall 不可用。
+    if apm_offline && [ ! -s "$APM_PACKAGES_FILE" ]; then
+        log.error "$(apm_t "离线模式（APM_NO_AUTO_UPDATE=1）且本地没有仓库索引缓存，ssinstall 无法校验安装包；请联网执行 sudo apm update，或改用 apm ssaudit 安装本地 deb" "Offline mode (APM_NO_AUTO_UPDATE=1) with no cached repository index; ssinstall cannot verify packages. Run sudo apm update while online, or use apm ssaudit to install the local deb")"
+        return 1
+    fi
 
     local t result
     for t in "${targets[@]}"; do

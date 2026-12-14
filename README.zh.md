@@ -97,7 +97,7 @@ Usage:
 ```ini
 # 索引超过 24 小时自动刷新（秒；0=不按年龄刷新）
 APM_REPO_MAX_AGE=86400
-# 系统级关闭索引自动刷新（离线机器）
+# 离线模式：不自动刷新索引、不下载缺失的 deb（显式 apm update 仍可联网）
 APM_NO_AUTO_UPDATE=1
 # 下载缓存上限（MB；0=不限制）
 APM_CACHE_MAX_MB=2048
@@ -122,7 +122,11 @@ APM_LOCK_TIMEOUT=0
   下载失败都不会进入安装阶段（不会出现装了一半的中间状态）。安装每个包时
   会依次提示“校验包内容（路径检查）”“解包”“安装”，大包解包期间不再无输出。
 - 上面这些运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，白名单、
-  不执行代码；环境变量优先），例如 `APM_NO_AUTO_UPDATE=1` 可系统级关闭索引自动刷新。
+  不执行代码；环境变量优先；该文件由 apm 包提供，升级不覆盖修改），例如
+  `APM_NO_AUTO_UPDATE=1` 即离线模式：`install`/`upgrade`/`ssinstall`/`ssaudit`
+  不再联网获取索引或下载缺失的 deb，只用本地索引和下载缓存；离线且没有本地索引时
+  `ssinstall` 拒绝工作（它需要仓库索引校验），内网可改用 `apm ssaudit <本地deb>`。
+  显式 `sudo apm update` 仍可联网。
 - 仓库索引超过 24 小时（`APM_REPO_MAX_AGE` 可调，0 关闭）或仓库地址变化时，
   `install`/`upgrade` 会自动刷新一次索引；刷新失败沿用旧索引，离线环境可设
   `APM_NO_AUTO_UPDATE=1`。下载缓存默认上限 2GB（`APM_CACHE_MAX_MB`），

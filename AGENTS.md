@@ -89,8 +89,14 @@ apm clean
 - 运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，一行一个；只接受
   `APM_REPO_MAX_AGE`/`APM_NO_AUTO_UPDATE`/`APM_CACHE_MAX_MB`/`APM_DISK_MARGIN_MB`/
   `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
-  没有这个文件时行为与以前一致。例如要系统级关闭索引自动刷新：写
-  `APM_NO_AUTO_UPDATE=1` 到 `/etc/apm/apm.conf`。
+  这个文件由 apm 包提供（conffile，升级不覆盖修改），全部选项默认注释，行为与以前一致。
+  例如要系统级关闭索引自动刷新：写 `APM_NO_AUTO_UPDATE=1` 到 `/etc/apm/apm.conf`。
+- `APM_NO_AUTO_UPDATE=1` 即离线模式：`install`/`upgrade`/`ssinstall`/`ssaudit`
+  不再联网获取索引/服务配置，也不下载缺失的 deb——只用本地索引和下载缓存，
+  缺索引或缺缓存时直接报错（内网自带 deb 场景用 `apm install <本地deb>` 或
+  `apm ssaudit <本地deb>`）。离线且没有本地索引时 `ssinstall` 拒绝工作
+  （它必须按仓库索引校验）；`amber-pm-upgrade-notifier` 也会跳过每日检查。
+  显式 `sudo apm update` 不受影响。
 - 仓库索引超过 `APM_REPO_MAX_AGE` 秒（默认 24h）或仓库地址变化时，`apm install`/`upgrade`/
   `download` 等会自动刷新一次；自动刷新失败会告警并沿用旧索引，离线环境可用
   `APM_NO_AUTO_UPDATE=1` 关闭。索引写入仍是临时文件 + 原子改名。
@@ -130,7 +136,7 @@ apm clean
 # 索引超过 24 小时自动刷新（秒；0=不按年龄刷新）
 APM_REPO_MAX_AGE=86400
 
-# 系统级关闭索引自动刷新（离线机器）
+# 系统级离线模式：不自动刷新索引、不下载缺失的 deb
 APM_NO_AUTO_UPDATE=1
 
 # 下载缓存上限（MB；0=不限制）
@@ -222,7 +228,7 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 | `APM_NO_TRIGGERS=1` | 安装/卸载后不执行桌面集成等动作 |
 | `APM_LOCK_TIMEOUT` | 写操作等待并发锁的秒数（默认 0，表示一直等） |
 | `APM_REPO_MAX_AGE` | 索引最长多久自动刷新（秒，默认 86400；0=不自动刷新） |
-| `APM_NO_AUTO_UPDATE` | `1`=禁用索引过期自动刷新（离线环境） |
+| `APM_NO_AUTO_UPDATE` | `1`=离线模式：不自动刷新索引、不下载缺失的 deb（显式 `apm update` 仍可联网） |
 | `APM_CACHE_MAX_MB` | 下载缓存上限（MB，默认 2048；0=不限制） |
 | `APM_DISK_MARGIN_MB` | 安装空间预检额外要求的余量（MB，默认 64） |
 | `APM_DISK_CHECK` | `0`=关闭安装空间预检 |

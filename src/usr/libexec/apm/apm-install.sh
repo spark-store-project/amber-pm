@@ -288,8 +288,18 @@ apm_fetch_deb() { # 包名 [版本] -> 本地 deb 路径
             printf '%s\n' "$dest"
             return 0
         fi
+        if apm_offline; then
+            log.error "$(printf "$(apm_t "离线模式（APM_NO_AUTO_UPDATE=1）：缓存文件校验失败且无法重新下载: %s" "Offline mode (APM_NO_AUTO_UPDATE=1): cached file failed verification and cannot be re-downloaded: %s")" "$(basename "$dest")")"
+            return 1
+        fi
         log.warn "缓存文件校验失败，重新下载: $(basename "$dest")"
         rm -f -- "$dest"
+    fi
+
+    if apm_offline; then
+        log.error "$(printf "$(apm_t "离线模式（APM_NO_AUTO_UPDATE=1）：本地缓存里没有 %s（%s），无法下载" "Offline mode (APM_NO_AUTO_UPDATE=1): %s (%s) is not in the local cache and cannot be downloaded")" \
+            "$pkg" "$(basename "$fn")")"
+        return 1
     fi
 
     if ! _apm_dl_progress_enabled; then
@@ -1364,8 +1374,9 @@ _apm_prefetch_targets() { # 包名...
     local maxjobs="${APM_MAXNUM:-5}"
     case "$maxjobs" in '' | *[!0-9]*) maxjobs=5 ;; esac
 
-    # 多个包且 aria2 可用时，走“一个 aria2 进程并发下载整批”的路子
-    if [ "${#todo[@]}" -ge 2 ] && [ "$maxjobs" -gt 1 ] &&
+    # 多个包且 aria2 可用时，走“一个 aria2 进程并发下载整批”的路子。
+    # 离线模式只用缓存，逐个走 apm_fetch_deb 的缓存检查即可。
+    if ! apm_offline && [ "${#todo[@]}" -ge 2 ] && [ "$maxjobs" -gt 1 ] &&
         [ "$APM_DOWNLOAD_ENGINE" != "curl" ] && command -v aria2c >/dev/null 2>&1; then
         _apm_parallel_fetch "${todo[@]}"
         rc=$?

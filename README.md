@@ -119,7 +119,7 @@ Like `apt-fast.conf`, APM's operational policy can be set system-wide in
 ```ini
 # refresh the index when it is older than 24h (seconds; 0 = no age-based refresh)
 APM_REPO_MAX_AGE=86400
-# disable automatic index refresh system-wide (offline machines)
+# offline mode: no automatic index refresh and no downloads of missing debs
 APM_NO_AUTO_UPDATE=1
 # download cache cap (MB; 0 = unlimited)
 APM_CACHE_MAX_MB=2048
@@ -148,8 +148,13 @@ APM_LOCK_TIMEOUT=0
   is installed (no half-installed state). Each package is reported as
   "verifying contents (path check)", "unpacking", and "installing".
 - These tuning knobs can be set in `/etc/apm/apm.conf` (`KEY=VALUE`, whitelisted
-  keys, no code execution; environment variables win), e.g.
-  `APM_NO_AUTO_UPDATE=1` disables index auto-refresh system-wide.
+  keys, no code execution; environment variables win; the file ships with the
+  package and is kept as a conffile on upgrades), e.g. `APM_NO_AUTO_UPDATE=1`
+  enables offline mode: `install`/`upgrade`/`ssinstall`/`ssaudit` stop fetching
+  indexes or downloading missing debs and only use the local index and download
+  cache. With no local index and offline mode, `ssinstall` refuses to run (it
+  needs the repository index to verify); use `apm ssaudit <local.deb>` on an
+  intranet. An explicit `sudo apm update` still goes online.
 - The repository index is refreshed automatically when it is older than
   `APM_REPO_MAX_AGE` (default 24h; 0 disables) or when the repository URL
   changes; a failed refresh falls back to the existing index, and

@@ -174,6 +174,11 @@ apm_aptss_list_lookup() { # [--refresh]
     local refresh="${1:-}"
     if [ "$refresh" = "--refresh" ] || [ ! -s "$APM_REPO_LIST_FILE" ]; then
         local list_name="apm-${APM_ARCH}.list"
+        # 离线模式只允许显式 `apm update`（--refresh）联网
+        if [ "$refresh" != "--refresh" ] && apm_offline; then
+            log.debug "$(apm_t "离线模式：不获取服务源列表 $list_name" "Offline mode: not fetching the service list $list_name")"
+            return 1
+        fi
         log.info "$(apm_t "获取星火服务源列表 $list_name" "Fetching Spark service list $list_name")"
         if ! apm_http_get "$APM_SPARK_URL/$list_name" "$APM_REPO_LIST_FILE"; then
             log.debug "获取 $list_name 失败，沿用旧列表或回退到默认仓库地址"
@@ -455,6 +460,10 @@ apm_repo_ensure() {
         return 1
     fi
     if [ ! -s "$APM_PACKAGES_FILE" ]; then
+        if apm_offline; then
+            log.warn "$(apm_t "离线模式（APM_NO_AUTO_UPDATE=1）且本地没有仓库索引，跳过联网获取；只能安装本地 deb 或缓存里已有的依赖（联网后先执行 sudo apm update）" "Offline mode (APM_NO_AUTO_UPDATE=1) and no local repository index; skipping network fetch. Only local debs or dependencies already in the cache can be installed (run sudo apm update while online first)")"
+            return 1
+        fi
         log.info "$(apm_tk repo.fetching "本地没有仓库索引，正在获取..." "No local repository index; fetching...")"
         apm_repo_update
         return $?
@@ -476,8 +485,8 @@ apm_repo_ensure() {
     fi
 
     if [ "$stale" = "1" ]; then
-        if [ "${APM_NO_AUTO_UPDATE:-0}" = "1" ]; then
-            log.warn "$(apm_t "仓库索引已过期（或仓库地址已变化），APM_NO_AUTO_UPDATE=1，继续使用旧索引" "Repository index is stale (or the repository URL changed); APM_NO_AUTO_UPDATE=1, using the existing index")"
+        if apm_offline; then
+            log.warn "$(apm_t "仓库索引已过期（或仓库地址已变化），APM_NO_AUTO_UPDATE=1（离线模式），继续使用旧索引" "Repository index is stale (or the repository URL changed); APM_NO_AUTO_UPDATE=1 (offline mode), using the existing index")"
             return 0
         fi
         log.info "$(apm_t "仓库索引已过期（或仓库地址已变化），正在自动刷新..." "Repository index is stale (or the repository URL changed); refreshing automatically...")"

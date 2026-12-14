@@ -87,6 +87,11 @@ APM_REPO_MAX_AGE="${APM_REPO_MAX_AGE:-86400}"
 APM_CACHE_MAX_MB="${APM_CACHE_MAX_MB:-2048}"
 APM_DISK_MARGIN_MB="${APM_DISK_MARGIN_MB:-64}"
 
+# 离线模式（APM_NO_AUTO_UPDATE=1）：install/upgrade/ssinstall/ssaudit 等命令
+# 不再主动联网——不获取索引/服务配置，也不下载缺失的 deb，只用本地已有的
+# 索引和下载缓存；缺索引或缺缓存时直接报错。显式 `apm update` 不受影响。
+apm_offline() { [ "${APM_NO_AUTO_UPDATE:-0}" = "1" ]; }
+
 # aptss / apt-fast 加速参数（由 apm_aptss_conf_load 从服务端配置读取）
 APM_SPLITCON=8
 APM_MINSPLITSZ=1M

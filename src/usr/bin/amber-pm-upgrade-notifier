@@ -48,8 +48,20 @@ wait_for_network() {
     done
 }
 
+# 离线模式（APM_NO_AUTO_UPDATE=1）：不联网更新索引，直接跳过
+is_offline() {
+    [ "${APM_NO_AUTO_UPDATE:-0}" = "1" ] && return 0
+    local conf="${APM_CONFIG_FILE:-/etc/apm/apm.conf}"
+    [ -r "$conf" ] &&
+        grep -Eq '^[[:space:]]*APM_NO_AUTO_UPDATE[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$conf"
+}
+
 main() {
     command -v apm >/dev/null 2>&1 || exit 0
+    if is_offline; then
+        echo "离线模式（APM_NO_AUTO_UPDATE=1），跳过每日更新检查"
+        exit 0
+    fi
     wait_for_network
 
     # 清理缓存与孤儿依赖
