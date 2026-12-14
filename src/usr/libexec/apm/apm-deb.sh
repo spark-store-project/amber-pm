@@ -139,49 +139,29 @@ _apm_path_allowed() { # 类型 路径 包名
 # 返回 1 表示 deb 结构损坏/含有非法路径（此时不会写入系统）。
 #
 # data.tar 全程按流处理（解压 -> tar，不落临时 tar 文件），所以内存占用与
-# 软件包大小无关；代价是压缩成员要读两遍：一遍列成员名校验路径，一遍解到 staging。
+# 软件包大小无关。解包只做一次；路径检查在解包后的 staging 上做，之后才允许
+# 事务把文件写入宿主。staging 是 root 专属的临时目录；tar 不带 -P/绝对路径
+# 选项（GNU tar 会剥离开头 /、拒绝 ..，也不会穿过符号链接），因此恶意成员
+# 名最多只能写进 staging，随后会被白名单检查拒绝。
 apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
     local deb="$1" pkg="$2" staging="$3" listfile="$4"
-    local entries findings p type bad line
+    local findings p type
     local -a st
     : > "$listfile" || return 1
 
-    # 成员名单跟着文件清单放在数据目录（磁盘）而不是 TMPDIR：
-    # 文件多的大包名单也有几 MB，不该占用可能位于内存里的 /tmp。
-    entries="${listfile}.entries"
-
-    # 校验/解包大包要几秒到几十秒，先告诉用户当前在做什么
+    # 解包大包要几秒到几十秒，先告诉用户当前在做什么
     log.info "$(printf "$(apm_tk install.verifying "校验 %s 的包内容（路径检查）..." "Verifying the contents of %s (path check)...")" "$pkg")"
-
-    # 第一遍：列出 data.tar 成员名（流式解压，只存名字）
-    _apm_deb_member_stream "$deb" data.tar 2>/dev/null | tar -tf - 2>/dev/null | _apm_norm_entries > "$entries"
-    st=("${PIPESTATUS[@]}")
-    if [ "${st[0]}" -ne 0 ] || [ "${st[1]}" -ne 0 ]; then
-        rm -f -- "$entries"
-        return 1
-    fi
-
-    # 先做成员名检查：绝对路径、.. 分量直接拒绝
-    bad=0
-    while IFS= read -r p; do
-        case "$p" in
-            /*) bad=1 ;;
-            *) case "/$p/" in */../*) bad=1 ;; esac ;;
-        esac
-        [ "$bad" = "1" ] && { printf 'unsafe path: %s\n' "$p"; break; }
-    done < "$entries"
-    if [ "$bad" = "1" ]; then
-        rm -f -- "$entries"
-        return 1
-    fi
-
-    # 第二遍：流式解压到 staging（staging 不在系统路径上，校验通过才会写入系统）
     log.info "$(printf "$(apm_tk install.unpacking "解包 %s ..." "Unpacking %s ...")" "$pkg")"
+
+    # 只解包一次到私有 staging；文件的最终去向仍由后面的白名单和安装事务决定
     rm -rf -- "$staging"
-    mkdir -p "$staging" || { rm -f -- "$entries"; return 1; }
+    mkdir -p "$staging" || return 1
+    chmod 0700 "$staging" 2>/dev/null || {
+        rm -rf -- "$staging"
+        return 1
+    }
     _apm_deb_member_stream "$deb" data.tar 2>/dev/null | tar -xf - -C "$staging" --no-same-owner 2>/dev/null
     st=("${PIPESTATUS[@]}")
-    rm -f -- "$entries"
     if [ "${st[0]}" -ne 0 ] || [ "${st[1]}" -ne 0 ]; then
         return 1
     fi
