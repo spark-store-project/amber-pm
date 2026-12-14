@@ -1816,32 +1816,44 @@ apm_remove_pkg() { # 包名 [force]
 
     # 绝大多数包的文件都在自己的包目录里，直接 rm -rf 即可；
     # 只有 --force-outside-paths / addons 等越界文件才需要逐个判断共享。
-    local pkgdir f fpath
+    local pkgdir f filesfile
     pkgdir="$(apm_pkg_root "$pkg")"
     local outside
     outside="$(mktemp "${TMPDIR:-/tmp}/apm-outside.XXXXXX")" || return 1
-    while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        fpath="${APM_ROOT}${f}"
-        case "$fpath" in
-            "$pkgdir" | "$pkgdir"/*) continue ;;
-        esac
-        printf '%s\n' "$f" >> "$outside"
-    done < <(apm_db_files "$pkg")
+    filesfile="$(apm_db_pkg_dir "$pkg")/files.list"
+    if [ -f "$filesfile" ]; then
+        # 一次 awk 过滤出包目录之外的文件；不要逐行 shell read（管道读取会
+        # 退化成逐字节系统调用，几十万文件的包会慢十几秒）。
+        awk -v root="$APM_ROOT" -v pkgdir="$pkgdir" '
+            $0 == "" { next }
+            {
+                f = root $0
+                if (f == pkgdir || index(f, pkgdir "/") == 1) next
+                print
+            }' "$filesfile" > "$outside" || {
+            rm -f -- "$outside"
+            return 1
+        }
+    fi
 
     if [ -s "$outside" ]; then
-        local other
+        local other remove_list
         other="$(mktemp "${TMPDIR:-/tmp}/apm-other.XXXXXX")" || {
             rm -f -- "$outside"
             return 1
         }
         apm_db_other_files "$pkg" > "$other"
         # 一次 awk 建共享文件表，避免对每个文件 grep 整个 other 列表
-        awk 'NR==FNR { seen[$0]=1; next } !($0 in seen)' "$other" "$outside" |
-            while IFS= read -r f; do
-                rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
-            done
-        rm -f -- "$other"
+        remove_list="$(mktemp "${TMPDIR:-/tmp}/apm-remove.XXXXXX")" || {
+            rm -f -- "$outside" "$other"
+            return 1
+        }
+        awk 'NR==FNR { seen[$0]=1; next } !($0 in seen)' "$other" "$outside" > "$remove_list"
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            rm -f -- "${APM_ROOT}${f}" 2>/dev/null || true
+        done < "$remove_list"
+        rm -f -- "$remove_list" "$other"
     fi
     rm -f -- "$outside"
 

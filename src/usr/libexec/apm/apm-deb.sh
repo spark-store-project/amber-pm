@@ -142,7 +142,7 @@ _apm_path_allowed() { # 类型 路径 包名
 # 软件包大小无关；代价是压缩成员要读两遍：一遍列成员名校验路径，一遍解到 staging。
 apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
     local deb="$1" pkg="$2" staging="$3" listfile="$4"
-    local entries p type bad line
+    local entries findings p type bad line
     local -a st
     : > "$listfile" || return 1
 
@@ -187,6 +187,14 @@ apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
     fi
 
     # 从实际解包结果取类型，做路径白名单检查并生成文件清单
+    # 注意：不要用 < <(find ...)。Bash 从管道/进程替换逐字节 read，大包
+    # （几万到几十万个文件）会退化成几十万次 read 系统调用；先落盘再读，
+    # 同样的数据从 30 秒降到 1 秒以内。
+    findings="${listfile}.findings"
+    if ! (cd "$staging" && find . -mindepth 1 -printf '%y\t%P\n' 2>/dev/null) > "$findings"; then
+        rm -f -- "$findings"
+        return 1
+    fi
     while IFS=$'\t' read -r type p; do
         [ -n "$p" ] || continue
         case "$type" in
@@ -199,7 +207,8 @@ apm_deb_stage_payload() { # deb 包名 staging目录 文件清单输出
         fi
         # 不论是否越界都记录，--force-outside-paths 安装后才能正确卸载
         [ "$type" = "d" ] || printf '/%s\n' "$p" >> "$listfile"
-    done < <(cd "$staging" && find . -mindepth 1 -printf '%y\t%P\n' 2>/dev/null)
+    done < "$findings"
+    rm -f -- "$findings"
     return 0
 }
 
