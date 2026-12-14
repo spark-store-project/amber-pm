@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.1.0~rc4
+APM - Amber Package Manager 2.1.0~rc5
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
