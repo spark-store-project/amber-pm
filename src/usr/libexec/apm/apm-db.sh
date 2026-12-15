@@ -12,12 +12,56 @@ apm_db_pkg_dir() {
     printf '%s/%s\n' "$APM_DB_DIR" "$1"
 }
 
+# 只读命令（apm check 等）可以一次载入状态快照，避免对每个字段反复启动 awk。
+# 快照只在当前进程的只读阶段启用；任何数据库写入都会清掉它。
+declare -gA _APM_DB_SNAP_FIELDS=()
+declare -gA _APM_DB_SNAP_PKGS=()
+_APM_DB_SNAPSHOT_READY=0
+
+_apm_db_snapshot_build() {
+    local d pkg line key val
+    _APM_DB_SNAP_FIELDS=()
+    _APM_DB_SNAP_PKGS=()
+    _APM_DB_SNAPSHOT_READY=1
+    [ -d "$APM_DB_DIR" ] || return 0
+    for d in "$APM_DB_DIR"/*/; do
+        [ -f "${d}status" ] || continue
+        d="${d%/}"
+        pkg="${d##*/}"
+        _APM_DB_SNAP_PKGS[$pkg]=1
+        while IFS= read -r line; do
+            case "$line" in
+                *": "*)
+                    key="${line%%: *}"
+                    val="${line#*: }"
+                    _APM_DB_SNAP_FIELDS["$pkg|$key"]="$val"
+                    ;;
+            esac
+        done < "${d}/status"
+    done
+}
+
+_apm_db_snapshot_clear() {
+    _APM_DB_SNAPSHOT_READY=0
+    _APM_DB_SNAP_FIELDS=()
+    _APM_DB_SNAP_PKGS=()
+}
+
 apm_db_installed() {
+    if [ "${_APM_DB_SNAPSHOT_READY:-0}" = "1" ]; then
+        [ -n "${_APM_DB_SNAP_PKGS[$1]:-}" ]
+        return
+    fi
     [ -f "$(apm_db_pkg_dir "$1")/status" ]
 }
 
 apm_db_field() { # 包名 字段
     local f
+    if [ "${_APM_DB_SNAPSHOT_READY:-0}" = "1" ]; then
+        [ -n "${_APM_DB_SNAP_PKGS[$1]:-}" ] || return 1
+        printf '%s\n' "${_APM_DB_SNAP_FIELDS[$1|$2]:-}"
+        return 0
+    fi
     f="$(apm_db_pkg_dir "$1")/status"
     [ -f "$f" ] || return 1
     awk -v k="$2" '
@@ -41,6 +85,12 @@ apm_db_installed_at() { apm_db_field "$1" Installed-At; }
 
 apm_db_list() {
     local d
+    if [ "${_APM_DB_SNAPSHOT_READY:-0}" = "1" ]; then
+        for d in "${!_APM_DB_SNAP_PKGS[@]}"; do
+            printf '%s\n' "$d"
+        done
+        return 0
+    fi
     [ -d "$APM_DB_DIR" ] || return 0
     for d in "$APM_DB_DIR"/*/; do
         [ -f "${d}status" ] || continue
@@ -63,6 +113,7 @@ apm_db_write_status() {
     local pre="${10:-}" provides="${11:-}" conflicts="${12:-}" breaks="${13:-}"
     local replaces="${14:-}" recommends="${15:-}" suggests="${16:-}"
     local dir tmp
+    _apm_db_snapshot_clear
     dir="$(apm_db_pkg_dir "$pkg")"
     mkdir -p "$dir" || return 1
     tmp="$dir/.status.tmp"
@@ -134,6 +185,7 @@ apm_db_files_count() {
 
 apm_db_remove() { # 包名
     local dir
+    _apm_db_snapshot_clear
     dir="$(apm_db_pkg_dir "$1")"
     [ -d "$dir" ] || return 0
     rm -rf -- "$dir"
@@ -170,6 +222,7 @@ apm_history_add() { # 动作 包名 旧版本 新版本
 
 apm_db_set_flag() { # 包名 字段 值
     local f
+    _apm_db_snapshot_clear
     f="$(apm_db_pkg_dir "$1")/status"
     [ -f "$f" ] || return 1
     local key="$2" val="$3" tmp

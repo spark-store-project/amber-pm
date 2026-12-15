@@ -139,11 +139,17 @@ APM_HISTORY_MAX_LINES=10000
   base（检查 Depends、应用 info、addons 注册和运行中的 overlay）。
 - 依赖关系支持 `Provides` 虚拟包、`Conflicts`/`Breaks` 冲突检查、`Pre-Depends`；
   `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`apm check`
-  检查已安装包的依赖/冲突并报告缺失的推荐包。
+  检查已安装包的依赖/冲突并报告缺失的推荐包。推荐包在硬依赖安装完成后单独处理，
+  解析阶段会跳过与已安装包冲突的推荐包；某个推荐包安装失败只回滚它自己的事务，
+  其它成功的推荐包和主安装都保留。
 - 冲突包如果被候选包的 `Replaces` 声明，且反向依赖能被候选包的 `Provides`
-  满足，会在安装候选包时自动移除；无法满足时拒绝安装。
-- 安装/升级使用整批事务：整批中任一步失败都会回滚本批已安装/升级的包；
+  满足，会在安装候选包时自动移除；无法满足时拒绝安装。确认前会列出将被移除的
+  旧包；替换卸载和普通 remove 一样删除用户数据并处理包目录外文件。
+- 安装/升级/remove/autoremove 使用整批事务：整批中任一步失败都会回滚本批已经
+  完成的安装/升级/卸载；
   `apm log` 可查看持久化的安装/升级/卸载历史（`apm-conf/history.log`）。
+- provider 解析失败会回退到下一个可满足的 `Provides` 提供者；仓库 Provides
+  使用懒加载反向索引，避免每个虚拟依赖都扫描整个 Packages 索引。
 - `apm ssinstall`/`apm ssaudit` 会先把 deb 复制到 `/var/lib/apm/.ssinstall.*`
   （root 0700/0600，磁盘而不是 tmpfs），校验和安装都只使用副本，避免校验后原文件
   被替换；副本结束即删，强杀残留由下次写操作清理。

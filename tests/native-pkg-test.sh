@@ -1526,14 +1526,40 @@ run_apm update >/dev/null
 out="$(run_apm install -y old-repl old-user)"
 assert_file "$(state)/old-repl/files/core/name.txt" "替换前旧包已安装"
 assert_file "$(state)/old-user/files/core/name.txt" "依赖旧包的包已安装"
+mkdir -p "$HOMES/.apm/old-repl"
+printf 'old-data\n' > "$HOMES/.apm/old-repl/marker"
 out="$(run_apm install -y new-repl)"
 assert_contains "自动替换提示" "$out" "自动替换"
+assert_contains "替换计划提前展示" "$out" "将会移除"
 assert_no_file "$(state)/old-repl" "替换后旧包已移除"
 assert_file "$(state)/new-repl/files/core/name.txt" "替换包已安装"
 assert_file "$(state)/old-user/files/core/name.txt" "依赖旧包的用户包保留"
+assert_no_file "$HOMES/.apm/old-repl" "自动替换不保留旧包用户数据"
 out="$(run_apm check)"
 assert_contains "Provides 让旧依赖关系继续成立" "$out" "检查通过"
 run_apm remove -y old-user new-repl >/dev/null
+
+# 自动替换允许处理旧包的目录外文件
+old_out_data="$(rel_data old-out)"
+mkdir -p "$old_out_data/usr/bin"
+printf 'outside\n' > "$old_out_data/usr/bin/old-out-marker"
+make_deb "$REL_DIR/old-out_1.0_all.deb" old-out 1.0 "" "$old_out_data"
+new_out_data="$(rel_data new-out)"
+make_deb "$REL_DIR/new-out_2.0_all.deb" new-out 2.0 "" "$new_out_data" \
+    "Conflicts: old-out
+Replaces: old-out
+Provides: old-out"
+cp "$REL_DIR/old-out_1.0_all.deb" "$REL_DIR/new-out_2.0_all.deb" \
+   "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+run_apm install -y --force-outside-paths old-out >/dev/null
+assert_file "$ROOT/usr/bin/old-out-marker" "替换前的目录外文件已写入"
+out="$(run_apm install -y new-out)"
+assert_file "$(state)/new-out/files/core/name.txt" "允许目录外文件的包完成自动替换"
+assert_no_file "$ROOT/usr/bin/old-out-marker" "自动替换清理旧包目录外文件"
+assert_no_file "$(state)/old-out" "自动替换清理旧包目录"
+run_apm remove -y new-out >/dev/null
 
 # 没有 Provides 满足旧包的反向依赖时，替换必须拒绝
 run_apm install -y old-repl old-user >/dev/null
@@ -1543,6 +1569,68 @@ assert_file "$(state)/old-repl/files/core/name.txt" "拒绝替换后旧包保留
 assert_no_file "$(state)/new-bad" "拒绝替换后新包未安装"
 assert_file "$(state)/old-user/files/core/name.txt" "拒绝替换后依赖旧包的用户包保留"
 run_apm remove -y old-user old-repl >/dev/null
+
+# 22. Recommends 预检查与失败隔离
+rec_parent_data="$(rel_data rec-parent-conflict)"
+make_deb "$REL_DIR/rec-parent-conflict_1.0_all.deb" rec-parent-conflict 1.0 "" "$rec_parent_data" \
+    "Recommends: rel-conflict-b"
+rec_parent_evil_data="$(rel_data rec-parent-evil)"
+make_deb "$REL_DIR/rec-parent-evil_1.0_all.deb" rec-parent-evil 1.0 "" "$rec_parent_evil_data" \
+    "Recommends: evil-path, rel-provider"
+cp "$REL_DIR/rec-parent-conflict_1.0_all.deb" \
+   "$REL_DIR/rec-parent-evil_1.0_all.deb" "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+
+run_apm install -y rel-conflict-a >/dev/null
+out="$(run_apm install -y rec-parent-conflict)"
+assert_file "$(state)/rec-parent-conflict/files/core/name.txt" "推荐包冲突时主包仍安装"
+assert_no_file "$(state)/rel-conflict-b" "无法安装的推荐包被跳过"
+assert_not_contains "冲突推荐包不进入计划" "$out" "rel-conflict-b"
+run_apm remove -y rec-parent-conflict rel-conflict-a >/dev/null
+
+out="$(run_apm install -y rec-parent-evil 2>&1)"
+assert_file "$(state)/rec-parent-evil/files/core/name.txt" "推荐包安装失败时主包仍安装"
+assert_no_file "$(state)/evil-path" "安装失败的推荐包已回滚"
+assert_file "$(state)/rel-provider/files/core/name.txt" "其它成功的推荐包保留"
+assert_contains "推荐包失败不影响主包" "$out" "主安装不受影响"
+run_apm remove -y rec-parent-evil rel-provider >/dev/null
+
+# 23. 同时卸载 B、C 时，依赖于 B | C 的 D 也必须进入卸载闭包
+alt_b_data="$(rel_data alt-b)"
+make_deb "$REL_DIR/alt-b_1.0_all.deb" alt-b 1.0 "" "$alt_b_data"
+alt_c_data="$(rel_data alt-c)"
+make_deb "$REL_DIR/alt-c_1.0_all.deb" alt-c 1.0 "" "$alt_c_data"
+alt_user_data="$(rel_data alt-user)"
+make_deb "$REL_DIR/alt-user_1.0_all.deb" alt-user 1.0 "alt-b | alt-c" "$alt_user_data"
+cp "$REL_DIR/alt-b_1.0_all.deb" "$REL_DIR/alt-c_1.0_all.deb" \
+   "$REL_DIR/alt-user_1.0_all.deb" "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+run_apm install -y alt-user alt-b alt-c >/dev/null
+run_apm remove -y alt-b alt-c >/dev/null
+assert_no_file "$(state)/alt-user" "同时卸载所有替代项时依赖方被一并卸载"
+assert_no_file "$(state)/alt-b" "替代项 B 已卸载"
+assert_no_file "$(state)/alt-c" "替代项 C 已卸载"
+
+# 24. provider 解析失败时回退到下一个 Provides 提供者
+bad_provider_data="$(rel_data bad-provider)"
+make_deb "$REL_DIR/bad-provider_1.0_all.deb" bad-provider 1.0 "fb-missing" "$bad_provider_data" \
+    "Provides: fb-virt"
+good_provider_data="$(rel_data good-provider)"
+make_deb "$REL_DIR/good-provider_1.0_all.deb" good-provider 1.0 "" "$good_provider_data" \
+    "Provides: fb-virt"
+fb_consumer_data="$(rel_data fb-consumer)"
+make_deb "$REL_DIR/fb-consumer_1.0_all.deb" fb-consumer 1.0 "fb-virt" "$fb_consumer_data"
+cp "$REL_DIR/bad-provider_1.0_all.deb" "$REL_DIR/good-provider_1.0_all.deb" \
+   "$REL_DIR/fb-consumer_1.0_all.deb" "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+out="$(run_apm install -y fb-consumer 2>&1)"
+assert_file "$(state)/good-provider/files/core/name.txt" "provider 解析失败后回退到下一个提供者"
+assert_no_file "$(state)/bad-provider" "失败的 provider 未被安装"
+assert_file "$(state)/fb-consumer/files/core/name.txt" "回退成功后依赖方已安装"
+run_apm remove -y fb-consumer good-provider >/dev/null
 
 # 22. history.log 条数上限
 HIST_ROOT="$WORK/history-cap"

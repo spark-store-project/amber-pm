@@ -172,13 +172,22 @@ APM_HISTORY_MAX_LINES=10000
 - Relationship metadata supports `Provides` virtual packages,
   `Conflicts`/`Breaks` checks and `Pre-Depends`; `Recommends` are installed by
   default (`--no-install-recommends` disables them). `apm check` verifies
-  installed dependencies/conflicts and reports missing recommends.
+  installed dependencies/conflicts and reports missing recommends. Recommended
+  packages run in a separate phase; conflicts are pre-checked and a failed
+  recommended package rolls back only itself; other recommends and the main
+  installation remain.
 - A conflicting installed package is automatically replaced when the new
   package declares it in `Replaces` and its `Provides` satisfies the old
-  package's reverse dependencies; otherwise installation is refused.
-- Install/upgrade runs as a batch transaction: if any package in the batch fails,
-  every package installed/upgraded in that batch is rolled back. `apm log` shows
-  persistent install/upgrade/remove history (`apm-conf/history.log`).
+  package's reverse dependencies; otherwise installation is refused. The
+  replacement plan is shown before confirmation; replacement removal deletes
+  user data and handles files outside the package directory like normal remove.
+- Install/upgrade/remove/autoremove run as batch transactions: if any package in
+  the batch fails, every completed install/upgrade/remove in that batch is
+  rolled back. `apm log` shows persistent install/upgrade/remove history
+  (`apm-conf/history.log`).
+- Failed provider resolution falls back to the next satisfying `Provides`
+  provider; repository Provides use a lazy reverse index instead of scanning
+  the whole Packages file for every virtual dependency.
 - `apm ssinstall`/`apm ssaudit` copy the deb into `/var/lib/apm/.ssinstall.*`
   (root-only 0700/0600, on disk rather than tmpfs) and verify/install only that
   copy, so replacing the original after verification cannot change what gets
