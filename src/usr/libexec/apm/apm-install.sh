@@ -291,6 +291,38 @@ _apm_conflicts_with_installed() { # 安装包 Conflicts/Breaks字段
     done
 }
 
+# 已安装包声明的 Conflicts/Breaks 是否与候选包冲突（候选包可能通过 Provides 命中）
+_apm_installed_conflicts_with_pkg() { # 候选包名 候选版本 Provides字段
+    local pkg="$1" version="$2" provides="$3" q label field item alt parsed name op req
+    local -a items=() alts=()
+    for q in $(apm_db_list); do
+        [ "$q" = "$pkg" ] && continue
+        for label in Conflicts Breaks; do
+            if [ "$label" = "Conflicts" ]; then
+                field="$(apm_db_conflicts "$q")"
+            else
+                field="$(apm_db_breaks "$q")"
+            fi
+            [ -n "$field" ] || continue
+            IFS=',' read -ra items <<< "$field"
+            for item in "${items[@]}"; do
+                IFS='|' read -ra alts <<< "$item"
+                for alt in "${alts[@]}"; do
+                    parsed="$(_apm_rel_parse_item "$alt")" || continue
+                    IFS=$'\t' read -r name op req <<< "$parsed"
+                    [ -n "$name" ] || continue
+                    if [ "$name" = "$pkg" ] &&
+                       _apm_ver_satisfies "$version" "$op" "$req"; then
+                        printf '%s\t%s\n' "$q" "$name"
+                    elif _apm_provides_satisfies "$provides" "$name" "$op" "$req"; then
+                        printf '%s\t%s\n' "$q" "$name"
+                    fi
+                done
+            done
+        done
+    done
+}
+
 # Replaces 字段是否声明替换 target（可带版本约束，按目标已安装版本判断）
 _apm_replaces_matches() { # Replaces字段 目标包名
     local field="$1" target="$2" item alt parsed name op req ver
@@ -400,8 +432,8 @@ _apm_auto_replace_conflicts() { # 包名 Conflicts Breaks Replaces Provides
 }
 
 # 安装前检查 Conflicts/Breaks 是否与已安装包冲突
-_apm_install_check_conflicts() { # 包名 Conflicts Breaks
-    local pkg="$1" conflicts="$2" breaks="$3" hits label field
+_apm_install_check_conflicts() { # 包名 Conflicts Breaks 版本 Provides
+    local pkg="$1" conflicts="$2" breaks="$3" version="$4" provides="$5" hits label field reverse
     for label in Conflicts Breaks; do
         if [ "$label" = "Conflicts" ]; then field="$conflicts"; else field="$breaks"; fi
         [ -n "$field" ] || continue
@@ -413,6 +445,14 @@ _apm_install_check_conflicts() { # 包名 Conflicts Breaks
             return 1
         fi
     done
+    # 已安装/本批前序包可能在自己的 Conflicts/Breaks 里声明了本包
+    reverse="$(_apm_installed_conflicts_with_pkg "$pkg" "$version" "$provides")"
+    if [ -n "$reverse" ]; then
+        log.error "$(printf "$(apm_t "%s 与以下已安装包声明的冲突，已拒绝安装：" "%s conflicts with installed package(s) declaring a conflict; installation refused:")" "$pkg")"
+        printf '%s\n' "$reverse" | sed 's/^/    /' >&2
+        log.error "$(apm_t "请先卸载冲突的包后重试" "Remove the conflicting package(s) first")"
+        return 1
+    fi
     return 0
 }
 
@@ -1402,7 +1442,7 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     _apm_auto_replace_conflicts "$pkg" "$conflicts" "$breaks" "$replaces" "$provides" || return 1
 
     # Conflicts/Breaks 与已安装包（含本批已安装的前序包）冲突时拒绝
-    _apm_install_check_conflicts "$pkg" "$conflicts" "$breaks" || return 1
+    _apm_install_check_conflicts "$pkg" "$conflicts" "$breaks" "$version" "$provides" || return 1
 
     # 从这里开始事务：下面任何一步失败，EXIT trap 都会把系统恢复原样。
     _apm_txn_begin "$pkg" "$staging" "$listfile" || return 1
@@ -2228,23 +2268,46 @@ _apm_dep_alt_name() {
 
 # 包 deps 是否真的依赖 target（考虑 | 替代项：其它替代项已安装则不算）
 apm_pkg_depends_on() { # 依赖字符串 目标包名
-    local deps="$1" target="$2" item alt name
+    local deps="$1" target="$2" item alt parsed name op req target_provides q q_provides
+    local needs_target satisfied_by_other
     [ -n "$deps" ] || return 1
     local -a items=() alts=()
+    target_provides="$(apm_db_provides "$target")"
     IFS=',' read -ra items <<< "$deps"
     for item in "${items[@]}"; do
-        local has_target=0 satisfied=0
+        needs_target=0
+        satisfied_by_other=0
         IFS='|' read -ra alts <<< "$item"
         for alt in "${alts[@]}"; do
-            name="$(_apm_dep_alt_name "$alt")"
+            parsed="$(_apm_rel_parse_item "$alt")" || continue
+            IFS=$'\t' read -r name op req <<< "$parsed"
             [ -n "$name" ] || continue
-            if [ "$name" = "$target" ]; then
-                has_target=1
-            elif apm_db_installed "$name"; then
-                satisfied=1
+            if [ "$name" = "$target" ] &&
+               _apm_ver_satisfies "$(apm_db_version "$target")" "$op" "$req"; then
+                needs_target=1
+            elif [ -n "$target_provides" ] &&
+                 _apm_provides_satisfies "$target_provides" "$name" "$op" "$req"; then
+                needs_target=1
+            fi
+            # 其它已安装包（含其它 Provides 提供者）能满足这个替代项吗？
+            if [ "$name" != "$target" ] && apm_db_installed "$name" &&
+               _apm_ver_satisfies "$(apm_db_version "$name")" "$op" "$req"; then
+                satisfied_by_other=1
+            fi
+            for q in $(apm_db_list); do
+                [ "$q" = "$target" ] && continue
+                q_provides="$(apm_db_provides "$q")"
+                [ -n "$q_provides" ] || continue
+                if _apm_provides_satisfies "$q_provides" "$name" "$op" "$req"; then
+                    satisfied_by_other=1
+                    break
+                fi
+            done
+            if [ "$needs_target" = "1" ] && [ "$satisfied_by_other" = "1" ]; then
+                break
             fi
         done
-        [ "$has_target" = "1" ] && [ "$satisfied" = "0" ] && return 0
+        [ "$needs_target" = "1" ] && [ "$satisfied_by_other" = "0" ] && return 0
     done
     return 1
 }

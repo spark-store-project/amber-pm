@@ -1435,6 +1435,9 @@ make_deb "$REL_DIR/rel-conflict-a_1.0_all.deb" rel-conflict-a 1.0 "" "$rel_confl
 rel_conflict_b_data="$(rel_data rel-conflict-b)"
 make_deb "$REL_DIR/rel-conflict-b_1.0_all.deb" rel-conflict-b 1.0 "" "$rel_conflict_b_data" \
     "Conflicts: rel-conflict-a"
+rel_conflict_c_data="$(rel_data rel-conflict-c)"
+make_deb "$REL_DIR/rel-conflict-c_1.0_all.deb" rel-conflict-c 1.0 "" "$rel_conflict_c_data" \
+    "Conflicts: rel-conflict-a"
 rel_recommend_data="$(rel_data rel-recommend)"
 make_deb "$REL_DIR/rel-recommend_1.0_all.deb" rel-recommend 1.0 "" "$rel_recommend_data" \
     "Recommends: rel-provider"
@@ -1447,7 +1450,9 @@ assert_file "$(state)/rel-provider/files/core/name.txt" "Provides 虚拟包依�
 assert_file "$(state)/rel-consumer/files/core/name.txt" "依赖虚拟包的包已安装"
 out="$(run_apm check)"
 assert_contains "apm check 正常通过" "$out" "检查通过"
-run_apm remove -y rel-consumer rel-provider >/dev/null
+run_apm remove -y rel-provider >/dev/null
+assert_no_file "$(state)/rel-provider" "卸载 Provides 提供者时包含虚拟依赖方"
+assert_no_file "$(state)/rel-consumer" "虚拟依赖方随提供者一起卸载"
 
 run_apm install -y rel-conflict-a >/dev/null
 out="$(run_apm install -y rel-conflict-b 2>&1)" || true
@@ -1460,6 +1465,12 @@ out="$(run_apm install -y rel-conflict-a rel-conflict-b 2>&1)" || true
 assert_contains "批量失败时报告冲突" "$out" "冲突"
 assert_no_file "$(state)/rel-conflict-a" "批量失败后已安装的第一个包已回滚"
 assert_no_file "$(state)/rel-conflict-b" "批量失败后第二个包未安装"
+
+# 已安装的前序包声明的 Conflicts 也要反向限制本包
+out="$(run_apm install -y rel-conflict-c rel-conflict-a 2>&1)" || true
+assert_contains "反向声明冲突时拒绝" "$out" "冲突"
+assert_no_file "$(state)/rel-conflict-c" "反向冲突拒绝后第一个包已回滚"
+assert_no_file "$(state)/rel-conflict-a" "反向冲突拒绝后第二个包未安装"
 
 # 破坏依赖后 apm check 能发现
 run_apm install -y rel-consumer >/dev/null
