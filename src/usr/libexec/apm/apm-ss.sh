@@ -158,6 +158,20 @@ apm_cmd_ssaudit() {
     done
     [ ${#targets[@]} -gt 0 ] || die "$(apm_t "用法: apm ssaudit <本地deb路径>" "Usage: apm ssaudit <local deb path>")"
 
+    local t
+    for t in "${targets[@]}"; do
+        if [ ! -f "$t" ] || [ "${t##*.}" != "deb" ]; then
+            log.error "$(apm_t "ssaudit 只支持本地 .deb，不接受在线包名: $t" "ssaudit only supports a local .deb, not an online package name: $t")"
+            return 1
+        fi
+    done
+    local deduped_out
+    deduped_out="$(apm_dedupe_local_debs "${targets[@]}")" || return 1
+    mapfile -t targets <<< "$deduped_out"
+    local ordered_out
+    ordered_out="$(apm_order_local_debs "${targets[@]}")" || return 1
+    mapfile -t targets <<< "$ordered_out"
+
     apm_require_root
     apm_lock || return 1
     apm_state_init
@@ -199,6 +213,20 @@ apm_cmd_ssinstall() {
         shift
     done
     [ ${#targets[@]} -gt 0 ] || die "$(apm_t "用法: apm ssinstall <本地deb路径>" "Usage: apm ssinstall <local deb path>")"
+
+    local t
+    for t in "${targets[@]}"; do
+        if [ ! -f "$t" ] || [ "${t##*.}" != "deb" ]; then
+            log.error "$(apm_t "ssinstall 只支持本地 .deb，不接受在线包名: $t" "ssinstall only supports a local .deb, not an online package name: $t")"
+            return 1
+        fi
+    done
+    local deduped_out
+    deduped_out="$(apm_dedupe_local_debs "${targets[@]}")" || return 1
+    mapfile -t targets <<< "$deduped_out"
+    local ordered_out
+    ordered_out="$(apm_order_local_debs "${targets[@]}")" || return 1
+    mapfile -t targets <<< "$ordered_out"
 
     apm_require_root
     apm_lock || return 1

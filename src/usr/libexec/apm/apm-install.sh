@@ -1416,6 +1416,57 @@ _apm_install_confirm() { # total assume_yes
     esac
 }
 
+# 同一批本地 deb 之间如果有 Depends 关系，先装被依赖的那个；否则
+# `apm install a.deb b.deb` 的结果会受参数顺序影响（a 依赖 b 时，b 还没装就
+# 会被当作缺失依赖去仓库找）。
+apm_order_local_debs() { # 本地 deb 路径...
+    local -a input=("$@") remaining=() result=()
+    local -A dep_map=() path_map=()
+    local p pkg deps name q dep found
+    for p in "${input[@]}"; do
+        pkg="$(apm_deb_control_field "$p" Package)"
+        [ -n "$pkg" ] || {
+            log.error "$(printf "$(apm_t "无法从本地 deb 读取包名: %s" "Cannot read package name from local deb: %s")" "$p")"
+            return 1
+        }
+        deps="$(apm_deb_control_field "$p" Depends)"
+        path_map["$pkg"]="$p"
+        dep_map["$pkg"]="$deps"
+        remaining+=("$pkg")
+    done
+    while [ ${#remaining[@]} -gt 0 ]; do
+        found=""
+        for pkg in "${remaining[@]}"; do
+            dep=0
+            for name in $(apm_dep_names "${dep_map["$pkg"]}"); do
+                for q in "${remaining[@]}"; do
+                    if [ "$q" = "$name" ]; then
+                        dep=1
+                        break
+                    fi
+                done
+                [ "$dep" = "1" ] && break
+            done
+            if [ "$dep" = "0" ]; then
+                found="$pkg"
+                break
+            fi
+        done
+        if [ -z "$found" ]; then
+            log.error "$(apm_t "本地 deb 之间存在循环依赖，无法确定安装顺序" "The local debs have a dependency cycle; cannot determine install order")"
+            return 1
+        fi
+        result+=("${path_map["$found"]}")
+        local -a next=()
+        for pkg in "${remaining[@]}"; do
+            [ "$pkg" = "$found" ] || next+=("$pkg")
+        done
+        remaining=("${next[@]}")
+    done
+    [ ${#result[@]} -gt 0 ] && printf '%s\n' "${result[@]}"
+    return 0
+}
+
 apm_cmd_install() {
     local auto=0 force_outside=0 assume_yes=0
     local -a packages=()
@@ -1461,6 +1512,7 @@ apm_cmd_install() {
 
     # pkg=version 写法先拆开，通配符只作用在包名部分
     local -a spec_names=() spec_vers=()
+    local -A spec_seen=()
     for p in "${repo_specs[@]}"; do
         p_name="$p"
         p_ver=""
@@ -1474,6 +1526,11 @@ apm_cmd_install() {
                 fi
                 ;;
         esac
+        if [ -n "${spec_seen[$p_name]+x}" ] && [ "${spec_seen[$p_name]}" != "$p_ver" ]; then
+            log.warn "$(printf "$(apm_t "同一个包指定了多个版本: %s（%s 与 %s），采用最后指定的 %s" "Multiple versions requested for %s (%s and %s); using the last one: %s")" \
+                "$p_name" "${spec_seen[$p_name]:-未指定}" "${p_ver:-未指定}" "${p_ver:-仓库最新}")"
+        fi
+        spec_seen[$p_name]="$p_ver"
         spec_names+=("$p_name")
         spec_vers+=("$p_ver")
     done
@@ -1489,7 +1546,6 @@ apm_cmd_install() {
                 # shellcheck disable=SC2053 # 右侧必须保留为 glob 模式
                 [[ "$p_name" == ${spec_names[$i]} ]] || continue
                 p_ver="${spec_vers[$i]}"
-                [ -n "$p_ver" ] && break
             done
             if [ -n "$p_ver" ]; then
                 if ! apm_repo_has_pkg_version "$p_name" "$p_ver"; then
@@ -1512,6 +1568,34 @@ apm_cmd_install() {
             local_debs+=("$p")
         fi
     done
+    if [ ${#local_debs[@]} -gt 0 ]; then
+        local deduped_out
+        deduped_out="$(apm_dedupe_local_debs "${local_debs[@]}")" || return 1
+        mapfile -t local_debs <<< "$deduped_out"
+        local ordered_out
+        ordered_out="$(apm_order_local_debs "${local_debs[@]}")" || return 1
+        mapfile -t local_debs <<< "$ordered_out"
+        # apt 的语义：本地 deb 显式指定时优先于同名仓库包，不能因为同时写了
+        # `./foo.deb foo` 就报错；去掉同名仓库目标，保留本地 deb。
+        local lname lrepo local_hit
+        local -a remaining_names=()
+        for lrepo in "${names[@]}"; do
+            local_hit=0
+            for p in "${local_debs[@]}"; do
+                lname="$(apm_deb_control_field "$p" Package)"
+                if [ "$lname" = "$lrepo" ]; then
+                    local_hit=1
+                    break
+                fi
+            done
+            if [ "$local_hit" = "1" ]; then
+                log.info "$(printf "$(apm_t "本地 deb 优先，忽略仓库同名包: %s" "Local deb takes precedence; ignoring repository package: %s")" "$lrepo")"
+            else
+                remaining_names+=("$lrepo")
+            fi
+        done
+        names=("${remaining_names[@]}")
+    fi
 
     if [ ${#local_debs[@]} -gt 0 ]; then
         if [ "$assume_yes" != "1" ]; then

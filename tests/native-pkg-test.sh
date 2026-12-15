@@ -644,6 +644,9 @@ assert_contains "ssinstall 校验并安装" "$out" "已按星火仓库校验"
 assert_file "$(state)/fake-app/files/core/opt/fake/version.txt" "ssinstall 安装文件存在"
 assert_eq "ssinstall 不残留 root-only 副本" "" \
     "$(find "$(state)" -maxdepth 1 -name '.ssinstall.*' -print 2>/dev/null)"
+out="$(run_apm ssinstall "$REPO/pool/fake-app_2.0_all.deb" "$REPO/pool/fake-app_2.0_all.deb")"
+assert_eq "ssinstall 重复 deb 只校验安装一次" "1" \
+    "$(printf '%s\n' "$out" | grep -c '已按星火仓库校验')"
 out="$(run_apm ssinstall fake-addon)"
 assert_contains "ssinstall 拒绝在线包名" "$out" "只支持本地 .deb"
 assert_not_contains "ssinstall 不询问确认" "$out" "是否继续"
@@ -1349,6 +1352,65 @@ reason="$(bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; _apm_dl_reason "" "" "
 assert_contains "失败原因回退到 aria2 日志" "$reason" "Download aborted"
 reason="$(bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; _apm_dl_reason "超时。" "" "$2"' _ "$REPO_ROOT" "$A2_LOG")"
 assert_eq "已有 errorMessage 时原样保留" "超时。" "$reason"
+
+# 19. 本地 deb 参数去重与同包名冲突
+DUP_DIR="$WORK/dup-local"
+rm -rf "$DUP_DIR"
+mkdir -p "$DUP_DIR"
+DUP_DATA="$(pkg_data dup-local)"
+mkdir -p "$DUP_DATA/var/lib/apm/dup-local/files/core"
+printf 'hello\n' > "$DUP_DATA/var/lib/apm/dup-local/files/core/hello.txt"
+make_deb "$DUP_DIR/dup-local_1.0_all.deb" dup-local 1.0 "" "$DUP_DATA"
+out="$(run_apm install -y "$DUP_DIR/dup-local_1.0_all.deb" "$DUP_DIR/dup-local_1.0_all.deb")"
+assert_eq "重复本地 deb 只安装一次" "1" \
+    "$(printf '%s\n' "$out" | grep -c '安装 dup-local 1.0')"
+assert_file "$(state)/dup-local/files/core/hello.txt" "去重后本地包已安装"
+run_apm remove -y dup-local >/dev/null
+
+cp "$DUP_DIR/dup-local_1.0_all.deb" "$DUP_DIR/a.deb"
+cp "$DUP_DIR/dup-local_1.0_all.deb" "$DUP_DIR/b.deb"
+out="$(run_apm install -y "$DUP_DIR/a.deb" "$DUP_DIR/b.deb" 2>&1)" || true
+assert_eq "版本相同且内容相同的本地 deb 只装一次" "1" \
+    "$(printf '%s\n' "$out" | grep -c '安装 dup-local 1.0')"
+assert_file "$(state)/dup-local/files/core/hello.txt" "同版本本地 deb 去重后已安装"
+run_apm remove -y dup-local >/dev/null
+
+# 同包名不同版本：按 apt 的候选选择，取最高版本
+DUP2_DATA="$(pkg_data dup-local)"
+mkdir -p "$DUP2_DATA/var/lib/apm/dup-local/files/core"
+rm -f "$DUP2_DATA/var/lib/apm/dup-local/files/core/hello.txt"
+printf 'hello 2\n' > "$DUP2_DATA/var/lib/apm/dup-local/files/core/hello2.txt"
+make_deb "$DUP_DIR/dup-local_2.0_all.deb" dup-local 2.0 "" "$DUP2_DATA"
+out="$(run_apm install -y "$DUP_DIR/dup-local_1.0_all.deb" "$DUP_DIR/dup-local_2.0_all.deb" 2>&1)"
+assert_contains "同包名本地 deb 取最高版本" "$out" "选择较高版本 2.0"
+assert_file "$(state)/dup-local/files/core/hello2.txt" "最高版本本地包已安装"
+assert_no_file "$(state)/dup-local/files/core/hello.txt" "较低版本内容未安装"
+run_apm remove -y dup-local >/dev/null
+
+# 本地 deb 与同名仓库包同时指定时，本地 deb 优先（apt 的行为）
+out="$(run_apm install -y "$DUP_DIR/dup-local_1.0_all.deb" dup-local 2>&1)"
+assert_contains "本地 deb 优先于同名仓库包" "$out" "本地 deb 优先"
+assert_file "$(state)/dup-local/files/core/hello.txt" "本地 deb 覆盖仓库候选"
+run_apm remove -y dup-local >/dev/null
+
+# 本地 deb 之间的依赖要自动排在前面，不能依赖参数顺序
+DEP_DATA="$(pkg_data localdep)"
+mkdir -p "$DEP_DATA/var/lib/apm/localdep/files/core"
+printf 'dep\n' > "$DEP_DATA/var/lib/apm/localdep/files/core/dep.txt"
+make_deb "$DUP_DIR/localdep_1.0_all.deb" localdep 1.0 "" "$DEP_DATA"
+APP_DATA="$(pkg_data localapp)"
+mkdir -p "$APP_DATA/var/lib/apm/localapp/files/core"
+printf 'app\n' > "$APP_DATA/var/lib/apm/localapp/files/core/app.txt"
+make_deb "$DUP_DIR/localapp_1.0_all.deb" localapp 1.0 "localdep" "$APP_DATA"
+out="$(run_apm install -y "$DUP_DIR/localapp_1.0_all.deb" "$DUP_DIR/localdep_1.0_all.deb")"
+assert_contains "本地 deb 依赖被自动先装" "$out" "安装 localdep 1.0"
+assert_file "$(state)/localdep/files/core/dep.txt" "本地依赖包已安装"
+assert_file "$(state)/localapp/files/core/app.txt" "依赖它的本地包已安装"
+run_apm remove -y localapp localdep >/dev/null
+
+out="$(run_apm install -y 'fake-app=1.0' 'fake-app=2.0' 2>&1)" || true
+assert_contains "同一包名指定多个版本时采用最后一个" "$out" "采用最后指定的"
+assert_file "$(state)/fake-app" "最后指定的版本参数生效"
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

@@ -104,6 +104,71 @@ apm_deb_control_field() { # deb 字段
         END { print val }'
 }
 
+# 对本地 deb 参数列表按 apt 的候选选择方式处理：
+#   * 相同真实路径（含相对/绝对路径、symlink）只保留一次；
+#   * 同一个 Package 有多个版本：选择版本最高的一个（与 apt 一致）；
+#   * 版本相同且内容相同：去重；版本相同但内容不同：警告并采用最后指定的；
+#   * 不同路径但版本较低：跳过。
+apm_dedupe_local_debs() {
+    local p real pkg ver oldver oldpath cmp sha oldsha
+    local -A seen_path=() chosen_path=() chosen_ver=() chosen_sha=()
+    local -a order=()
+    for p in "$@"; do
+        real="$(realpath -- "$p" 2>/dev/null || printf '%s\n' "$p")"
+        [ -n "${seen_path["$real"]:-}" ] && continue
+        seen_path["$real"]=1
+        pkg="$(apm_deb_control_field "$p" Package)"
+        [ -n "$pkg" ] || {
+            log.error "$(printf "$(apm_t "无法从本地 deb 读取包名: %s" "Cannot read package name from local deb: %s")" "$p")"
+            return 1
+        }
+        ver="$(apm_deb_control_field "$p" Version)"
+        [ -n "$ver" ] || {
+            log.error "$(printf "$(apm_t "无法从本地 deb 读取版本: %s" "Cannot read version from local deb: %s")" "$p")"
+            return 1
+        }
+
+        if [ -z "${chosen_path["$pkg"]:-}" ]; then
+            chosen_path["$pkg"]="$p"
+            chosen_ver["$pkg"]="$ver"
+            chosen_sha["$pkg"]=""
+            order+=("$pkg")
+            continue
+        fi
+
+        oldpath="${chosen_path["$pkg"]}"
+        oldver="${chosen_ver["$pkg"]}"
+        cmp="$(apm_vercmp "$ver" "$oldver")"
+        if [ "$cmp" = "1" ]; then
+            log.info "$(printf "$(apm_t "同一包 %s 有多个本地 deb，选择较高版本 %s（跳过 %s）" "Multiple local debs provide %s; selecting the newer version %s (skipping %s)")" \
+                "$pkg" "$ver" "$oldver")"
+            chosen_path["$pkg"]="$p"
+            chosen_ver["$pkg"]="$ver"
+            chosen_sha["$pkg"]=""
+        elif [ "$cmp" = "0" ]; then
+            if [ -z "${chosen_sha["$pkg"]:-}" ]; then
+                oldsha="$(sha256sum -- "$oldpath" 2>/dev/null | cut -d' ' -f1)"
+                chosen_sha["$pkg"]="$oldsha"
+            fi
+            sha="$(sha256sum -- "$p" 2>/dev/null | cut -d' ' -f1)"
+            if [ "$sha" = "${chosen_sha["$pkg"]}" ]; then
+                continue
+            fi
+            log.warn "$(printf "$(apm_t "同一个包 %s 的版本 %s 有多个内容不同的本地 deb，采用最后指定的 %s" "Multiple local debs provide %s version %s with different contents; using the last one %s")" \
+                "$pkg" "$ver" "$p")"
+            chosen_path["$pkg"]="$p"
+            chosen_ver["$pkg"]="$ver"
+            chosen_sha["$pkg"]="$sha"
+        else
+            log.info "$(printf "$(apm_t "跳过较低版本的本地 deb: %s %s（已有 %s）" "Skipping older local deb: %s %s (already have %s)")" \
+                "$pkg" "$ver" "$oldver")"
+        fi
+    done
+    for pkg in "${order[@]}"; do
+        printf '%s\n' "${chosen_path["$pkg"]}"
+    done
+}
+
 # data.tar 内的所有路径（规范化）
 apm_deb_data_entries() { # deb
     local -a st
