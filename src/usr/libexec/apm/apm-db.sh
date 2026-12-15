@@ -144,10 +144,22 @@ apm_history_file() {
 }
 
 apm_history_append() { # 已格式化的单行记录
-    local f
+    local f max count tmp
     f="$(apm_history_file)"
     mkdir -p "${APM_CONF_DIR:-$APM_STATE_DIR/apm-conf}" 2>/dev/null || return 1
-    printf '%s\n' "$1" >> "$f" 2>/dev/null
+    printf '%s\n' "$1" >> "$f" 2>/dev/null || return 1
+    max="${APM_HISTORY_MAX_LINES:-10000}"
+    case "$max" in '' | *[!0-9]*) max=10000 ;; esac
+    [ "$max" -gt 0 ] || return 0
+    count="$(wc -l < "$f" 2>/dev/null || echo 0)"
+    case "$count" in '' | *[!0-9]*) count=0 ;; esac
+    [ "$count" -gt "$max" ] || return 0
+    tmp="${f}.tmp.$$"
+    if tail -n "$max" -- "$f" > "$tmp" 2>/dev/null; then
+        mv -f -- "$tmp" "$f" 2>/dev/null || rm -f -- "$tmp"
+    else
+        rm -f -- "$tmp"
+    fi
 }
 
 # 记录一条包操作历史：时间、动作、包名、旧版本、新版本

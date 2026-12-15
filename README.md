@@ -129,6 +129,8 @@ APM_DISK_MARGIN_MB=64
 APM_DISK_CHECK=1
 # seconds to wait for the concurrency lock (0 = wait forever)
 APM_LOCK_TIMEOUT=0
+# maximum entries kept in the operation history (0 = unlimited)
+APM_HISTORY_MAX_LINES=10000
 ```
 
 - `KEY=VALUE`, one per line, `#` starts a comment; only the keys above are
@@ -171,6 +173,9 @@ APM_LOCK_TIMEOUT=0
   `Conflicts`/`Breaks` checks and `Pre-Depends`; `Recommends` are installed by
   default (`--no-install-recommends` disables them). `apm check` verifies
   installed dependencies/conflicts and reports missing recommends.
+- A conflicting installed package is automatically replaced when the new
+  package declares it in `Replaces` and its `Provides` satisfies the old
+  package's reverse dependencies; otherwise installation is refused.
 - Install/upgrade runs as a batch transaction: if any package in the batch fails,
   every package installed/upgraded in that batch is rolled back. `apm log` shows
   persistent install/upgrade/remove history (`apm-conf/history.log`).

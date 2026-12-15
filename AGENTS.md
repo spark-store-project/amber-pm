@@ -91,7 +91,7 @@ apm clean
   （list/search/show/run/launch 等）不拿锁。锁文件常驻，不要手动删除。
 - 运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，一行一个；只接受
   `APM_REPO_MAX_AGE`/`APM_NO_AUTO_UPDATE`/`APM_CACHE_MAX_MB`/`APM_DISK_MARGIN_MB`/
-  `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
+  `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`/`APM_HISTORY_MAX_LINES`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
   这个文件由 apm 包提供（conffile，升级不覆盖修改），全部选项默认注释，行为与以前一致。
   例如要系统级关闭索引自动刷新：写 `APM_NO_AUTO_UPDATE=1` 到 `/etc/apm/apm.conf`。
 - `APM_NO_AUTO_UPDATE=1` 即离线模式：`install`/`upgrade`/`ssinstall`/`ssaudit`
@@ -118,7 +118,11 @@ apm clean
 - 关系字段：支持 `Depends`、`Pre-Depends`（含版本约束和 `|` 替代）、`Provides`
   虚拟包；安装前会检查 `Conflicts`/`Breaks` 与已安装包（及本批前序包）的冲突；
   `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`Replaces`/
-  `Suggests` 会被记录。`apm check` 检查已安装包的依赖/冲突并报告缺失的 Recommends。
+  `Suggests` 会被记录。冲突包如果被候选包的 `Replaces` 声明，且其反向依赖能被
+  候选包 `Provides` 满足，会先放进批量事务备份并自动替换；否则拒绝安装。
+  `apm check` 检查已安装包的依赖/冲突并报告缺失的 Recommends。
+- 架构名使用 Debian 约定；龙芯为 `loong64`（`loongarch64` 作为输入别名归一化），
+  仓库目录为 `loong64-apm`。
 - 安装和升级支持**整批事务**（`.batch.*`）：整批中任何包安装失败都会回滚本批已安装/
   升级的包；`apm log` 查看持久化历史。remove 仍是逐包执行，失败后重试会继续清理。
 
@@ -159,6 +163,9 @@ APM_DISK_CHECK=1
 
 # 写操作等待并发锁的秒数（0=一直等）
 APM_LOCK_TIMEOUT=0
+
+# 操作历史最多保留的条数（0=不限制）
+APM_HISTORY_MAX_LINES=10000
 ```
 
 - 格式是 `KEY=VALUE`，一行一个；`#` 开头为注释。
@@ -242,6 +249,7 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 | `APM_DISK_MARGIN_MB` | 安装空间预检额外要求的余量（MB，默认 64） |
 | `APM_DISK_CHECK` | `0`=关闭安装空间预检 |
 | `APM_CONFIG_FILE` | 运维参数配置文件（默认 `/etc/apm/apm.conf`） |
+| `APM_HISTORY_MAX_LINES` | 操作历史最多保留的条数（默认 10000；0=不限制） |
 | `APM_DOWNLOAD_ENGINE=curl` | 强制使用 curl 下载 |
 | `APM_NO_PROGRESS=1` | 关闭下载进度条（非 TTY 会自动关闭） |
 | `IS_ACE_ENV` / `IS_APM_ENV` | 容器内标识（由 ace-run 设置） |

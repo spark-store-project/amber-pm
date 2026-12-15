@@ -107,6 +107,8 @@ APM_DISK_MARGIN_MB=64
 APM_DISK_CHECK=1
 # 写操作等待并发锁的秒数（0=一直等）
 APM_LOCK_TIMEOUT=0
+# 操作历史最多保留的条数（0=不限制）
+APM_HISTORY_MAX_LINES=10000
 ```
 
 - `KEY=VALUE` 格式，一行一个，`#` 开头为注释；只接受上述白名单键，不执行代码。
@@ -138,6 +140,8 @@ APM_LOCK_TIMEOUT=0
 - 依赖关系支持 `Provides` 虚拟包、`Conflicts`/`Breaks` 冲突检查、`Pre-Depends`；
   `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`apm check`
   检查已安装包的依赖/冲突并报告缺失的推荐包。
+- 冲突包如果被候选包的 `Replaces` 声明，且反向依赖能被候选包的 `Provides`
+  满足，会在安装候选包时自动移除；无法满足时拒绝安装。
 - 安装/升级使用整批事务：整批中任一步失败都会回滚本批已安装/升级的包；
   `apm log` 可查看持久化的安装/升级/卸载历史（`apm-conf/history.log`）。
 - `apm ssinstall`/`apm ssaudit` 会先把 deb 复制到 `/var/lib/apm/.ssinstall.*`

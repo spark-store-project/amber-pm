@@ -1492,5 +1492,70 @@ run_apm remove -y rel-conflict-a >/dev/null
 out="$(run_apm log 20)"
 assert_contains "apm log 记录卸载操作" "$out" "remove"
 
+# 21. Provides + Conflicts + Replaces 的自动包替换
+old_repl_data="$(rel_data old-repl)"
+make_deb "$REL_DIR/old-repl_1.0_all.deb" old-repl 1.0 "" "$old_repl_data"
+old_user_data="$(rel_data old-user)"
+make_deb "$REL_DIR/old-user_1.0_all.deb" old-user 1.0 "old-repl" "$old_user_data"
+new_repl_data="$(rel_data new-repl)"
+make_deb "$REL_DIR/new-repl_2.0_all.deb" new-repl 2.0 "" "$new_repl_data" \
+    "Conflicts: old-repl
+Replaces: old-repl
+Provides: old-repl"
+new_bad_data="$(rel_data new-bad)"
+make_deb "$REL_DIR/new-bad_2.0_all.deb" new-bad 2.0 "" "$new_bad_data" \
+    "Conflicts: old-repl
+Replaces: old-repl"
+cp "$REL_DIR/old-repl_1.0_all.deb" "$REL_DIR/old-user_1.0_all.deb" \
+   "$REL_DIR/new-repl_2.0_all.deb" "$REL_DIR/new-bad_2.0_all.deb" \
+   "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+
+out="$(run_apm install -y old-repl old-user)"
+assert_file "$(state)/old-repl/files/core/name.txt" "替换前旧包已安装"
+assert_file "$(state)/old-user/files/core/name.txt" "依赖旧包的包已安装"
+out="$(run_apm install -y new-repl)"
+assert_contains "自动替换提示" "$out" "自动替换"
+assert_no_file "$(state)/old-repl" "替换后旧包已移除"
+assert_file "$(state)/new-repl/files/core/name.txt" "替换包已安装"
+assert_file "$(state)/old-user/files/core/name.txt" "依赖旧包的用户包保留"
+out="$(run_apm check)"
+assert_contains "Provides 让旧依赖关系继续成立" "$out" "检查通过"
+run_apm remove -y old-user new-repl >/dev/null
+
+# 没有 Provides 满足旧包的反向依赖时，替换必须拒绝
+run_apm install -y old-repl old-user >/dev/null
+out="$(run_apm install -y new-bad 2>&1)" || true
+assert_contains "无可满足的 Provides 时拒绝替换" "$out" "无法自动替换"
+assert_file "$(state)/old-repl/files/core/name.txt" "拒绝替换后旧包保留"
+assert_no_file "$(state)/new-bad" "拒绝替换后新包未安装"
+assert_file "$(state)/old-user/files/core/name.txt" "拒绝替换后依赖旧包的用户包保留"
+run_apm remove -y old-user old-repl >/dev/null
+
+# 22. history.log 条数上限
+HIST_ROOT="$WORK/history-cap"
+rm -rf "$HIST_ROOT"
+hist_lines="$(
+    APM_ROOT="$HIST_ROOT" APM_STATE_DIR="$HIST_ROOT/var/lib/apm" \
+    APM_CONF_DIR="$HIST_ROOT/var/lib/apm/apm-conf" APM_HISTORY_MAX_LINES=3 \
+    bash -c '
+        . "$1/src/usr/libexec/apm/apm-lib.sh"
+        . "$1/src/usr/libexec/apm/apm-db.sh"
+        for i in 1 2 3 4 5; do
+            apm_history_add install "p$i" 1 2
+        done
+        wc -l < "$(apm_history_file)"
+    ' _ "$REPO_ROOT"
+)"
+assert_eq "history.log 按 APM_HISTORY_MAX_LINES 截断" "3" "$(printf '%s' "$hist_lines" | tr -d ' ')"
+
+# 23. 龙芯架构名归一化：loongarch64 与 loong64 都规范化成仓库使用的 loong64
+arch_norm="$(
+    APM_ROOT="$HIST_ROOT" APM_ARCH=loongarch64 \
+    bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; printf "%s" "$APM_ARCH"' _ "$REPO_ROOT"
+)"
+assert_eq "loongarch64 归一化为 loong64" "loong64" "$arch_norm"
+
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

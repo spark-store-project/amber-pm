@@ -291,6 +291,114 @@ _apm_conflicts_with_installed() { # 安装包 Conflicts/Breaks字段
     done
 }
 
+# Replaces 字段是否声明替换 target（可带版本约束，按目标已安装版本判断）
+_apm_replaces_matches() { # Replaces字段 目标包名
+    local field="$1" target="$2" item alt parsed name op req ver
+    local -a items=() alts=()
+    [ -n "$field" ] && [ -n "$target" ] || return 1
+    IFS=',' read -ra items <<< "$field"
+    for item in "${items[@]}"; do
+        IFS='|' read -ra alts <<< "$item"
+        for alt in "${alts[@]}"; do
+            parsed="$(_apm_rel_parse_item "$alt")" || continue
+            IFS=$'\t' read -r name op req <<< "$parsed"
+            [ "$name" = "$target" ] || continue
+            if [ -z "$op" ] && [ -z "$req" ]; then
+                return 0
+            fi
+            ver="$(apm_db_version "$target" 2>/dev/null || true)"
+            [ -n "$ver" ] || continue
+            _apm_ver_satisfies "$ver" "$op" "$req" && return 0
+        done
+    done
+    return 1
+}
+
+# 在批量事务里移除一个已安装包：包目录和数据库整体挪进事务备份；成功随批量
+# 提交删除，失败随批量回滚恢复。用户家目录数据不在这里删除（自动替换保留）。
+_apm_batch_remove_pkg() { # 包名
+    local pkg="$1" pkgdir dbdir filesfile oldver tdir
+    [ -n "${APM_BATCH_DIR:-}" ] || {
+        log.error "$(apm_t "自动替换需要批量事务" "Automatic replacement requires a batch transaction")"
+        return 1
+    }
+    pkgdir="$(apm_pkg_root "$pkg")"
+    dbdir="$APM_DB_DIR/$pkg"
+    [ -d "$pkgdir" ] || {
+        log.error "$(printf "$(apm_t "无法自动替换 %s：包目录不存在" "Cannot automatically replace %s: package directory does not exist")" "$pkg")"
+        return 1
+    }
+    # 目前只自动迁移/替换完全位于包目录内的包；有目录外文件时拒绝，避免
+    # 共享文件/家目录数据在批量回滚里出现复杂的所有权转移。
+    filesfile="$dbdir/files.list"
+    if [ -f "$filesfile" ] &&
+       awk -v root="$APM_ROOT" -v pkgdir="$pkgdir" '
+           { f = root $0; if (f == pkgdir || index(f, pkgdir "/") == 1) next; found = 1; exit }
+           END { exit (found ? 0 : 1) }' "$filesfile"; then
+        log.error "$(printf "$(apm_t "无法自动替换 %s：它包含包目录外的文件，请先手动处理" "Cannot automatically replace %s: it contains files outside its package directory; handle it manually first")" "$pkg")"
+        return 1
+    fi
+    oldver="$(apm_db_version "$pkg" 2>/dev/null || true)"
+    _apm_txn_begin "$pkg" "" "" || return 1
+    if ! _apm_txn_backup_path "$pkgdir" ||
+       ! _apm_txn_backup_path "$dbdir"; then
+        tdir="$_APM_TXN_DIR"
+        _APM_TXN_DIR=""
+        _APM_TXN_ACTIVE=0
+        [ -n "$tdir" ] && _apm_txn_rollback_dir "$tdir"
+        return 1
+    fi
+    tdir="$_APM_TXN_DIR"
+    _APM_TXN_DIR=""
+    _APM_TXN_ACTIVE=0
+    if ! _apm_txn_move_to_batch "$tdir"; then
+        _apm_txn_rollback_dir "$tdir"
+        return 1
+    fi
+    _apm_history_record "replace" "$pkg" "$oldver" "-"
+    return 0
+}
+
+# 自动替换：候选包 A 的 Conflicts/Breaks 命中已安装包 B 时，如果 A 的
+# Replaces 声明了 B（或冲突里的虚拟名），就先把 B 放进批量备份并移除；
+# B 还有反向依赖时，要求 A 的 Provides 能提供 B，否则拒绝。
+_apm_auto_replace_conflicts() { # 包名 Conflicts Breaks Replaces Provides
+    local pkg="$1" conflicts="$2" breaks="$3" replaces="$4" provides="$5"
+    local label field hits q name rdeps
+    local -A seen=()
+    for label in Conflicts Breaks; do
+        if [ "$label" = "Conflicts" ]; then field="$conflicts"; else field="$breaks"; fi
+        [ -n "$field" ] || continue
+        hits="$(_apm_conflicts_with_installed "$pkg" "$field")"
+        [ -n "$hits" ] || continue
+        while IFS=$'\t' read -r q name; do
+            [ -n "$q" ] || continue
+            [ "${seen[$q]:-0}" = "1" ] && continue
+            seen[$q]=1
+            if [ "$(apm_db_held "$q" 2>/dev/null || echo 0)" = "1" ]; then
+                log.error "$(printf "$(apm_t "无法自动替换被 hold 的包: %s" "Cannot automatically replace held package: %s")" "$q")"
+                return 1
+            fi
+            if ! _apm_replaces_matches "$replaces" "$q" &&
+               ! _apm_replaces_matches "$replaces" "$name"; then
+                log.error "$(printf "$(apm_t "冲突包 %s 无法自动替换：%s 的 Replaces 未声明它" "Conflicting package %s cannot be automatically replaced: %s does not declare it in Replaces")" "$q" "$pkg")"
+                return 1
+            fi
+            rdeps="$(apm_installed_rdepends "$q")"
+            if [ -n "$rdeps" ]; then
+                if ! _apm_provides_satisfies "$provides" "$q" "" "" &&
+                   ! _apm_provides_satisfies "$provides" "$name" "" ""; then
+                    log.error "$(printf "$(apm_t "冲突包 %s 仍被其它包依赖，且 %s 未 Provides 它，无法自动替换" "Conflicting package %s is still required by other packages, and %s does not Provide it; cannot replace automatically")" "$q" "$pkg")"
+                    return 1
+                fi
+            fi
+            log.info "$(printf "$(apm_t "自动替换：%s 将替换已安装的 %s" "Automatic replacement: %s will replace installed %s")" "$pkg" "$q")"
+            _apm_batch_remove_pkg "$q" || return 1
+        done <<< "$hits"
+    done
+    return 0
+}
+
 # 安装前检查 Conflicts/Breaks 是否与已安装包冲突
 _apm_install_check_conflicts() { # 包名 Conflicts Breaks
     local pkg="$1" conflicts="$2" breaks="$3" hits label field
@@ -901,6 +1009,18 @@ _apm_history_record() { # 动作 包名 旧版本 新版本
     fi
 }
 
+_apm_txn_move_to_batch() { # 事务目录
+    [ -n "${APM_BATCH_DIR:-}" ] && [ -d "$APM_BATCH_DIR" ] || return 1
+    local tdir="$1" n=0 bpath
+    while [ -e "$APM_BATCH_DIR/committed/$n" ]; do n=$((n + 1)); done
+    bpath="$APM_BATCH_DIR/committed/$n"
+    if ! mv -f -- "$tdir" "$bpath" 2>/dev/null; then
+        log.error "$(printf "$(apm_t "无法把事务备份移入批量事务目录: %s" "Unable to move transaction backup into the batch directory: %s")" "$tdir")"
+        return 1
+    fi
+    return 0
+}
+
 _apm_txn_commit() {
     _APM_TXN_ACTIVE=0
     trap - EXIT INT TERM HUP 2>/dev/null || true
@@ -915,13 +1035,7 @@ _apm_txn_commit() {
     if [ -n "$staged" ]; then rm -rf -- "$staged" "$staged.list" 2>/dev/null || true; fi
     if [ -n "$listfile" ]; then rm -f -- "$listfile" 2>/dev/null || true; fi
     if [ -n "${APM_BATCH_DIR:-}" ] && [ -d "$APM_BATCH_DIR" ]; then
-        local n=0 bpath
-        while [ -e "$APM_BATCH_DIR/committed/$n" ]; do n=$((n + 1)); done
-        bpath="$APM_BATCH_DIR/committed/$n"
-        if ! mv -f -- "$tdir" "$bpath" 2>/dev/null; then
-            log.error "$(printf "$(apm_t "无法把事务备份移入批量事务目录: %s" "Unable to move transaction backup into the batch directory: %s")" "$tdir")"
-            return 1
-        fi
+        _apm_txn_move_to_batch "$tdir" || return 1
         return 0
     fi
     rm -rf -- "$tdir/backup" 2>/dev/null || true
@@ -1180,6 +1294,16 @@ apm_install_deb() {
     }
     case "$arch" in
         "" | all | "$APM_ARCH") ;;
+        loong64 | loongarch64)
+            case "$APM_ARCH" in
+                loong64 | loongarch64) ;;
+                *)
+                    log.error "$(printf "$(apm_t "%s 的架构 %s 与当前架构 %s 不兼容" "%s has architecture %s, which is incompatible with the current architecture %s")" \
+                        "$pkg" "$arch" "$APM_ARCH")"
+                    return 1
+                    ;;
+            esac
+            ;;
         *)
             log.error "$(printf "$(apm_t "%s 的架构 %s 与当前架构 %s 不兼容" "%s has architecture %s, which is incompatible with the current architecture %s")" \
                 "$pkg" "$arch" "$APM_ARCH")"
@@ -1273,6 +1397,9 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
 
     # 空间预检放在事务之前：不够就直接报错，不写系统
     _apm_check_install_space "$staging" "$pkg" "$is_base" || return 1
+
+    # 能自动替换的冲突包先放进批量事务备份并移除；不能替换的直接拒绝
+    _apm_auto_replace_conflicts "$pkg" "$conflicts" "$breaks" "$replaces" "$provides" || return 1
 
     # Conflicts/Breaks 与已安装包（含本批已安装的前序包）冲突时拒绝
     _apm_install_check_conflicts "$pkg" "$conflicts" "$breaks" || return 1

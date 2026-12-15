@@ -25,7 +25,7 @@ APM_ROOT="${APM_ROOT%/}"
 # 优先级：环境变量 > 配置文件 > 内置默认值。
 APM_CONFIG_FILE="${APM_CONFIG_FILE:-${APM_ROOT}/etc/apm/apm.conf}"
 _APM_CFG_KEYS=(APM_REPO_MAX_AGE APM_NO_AUTO_UPDATE APM_CACHE_MAX_MB \
-    APM_DISK_MARGIN_MB APM_DISK_CHECK APM_LOCK_TIMEOUT)
+    APM_DISK_MARGIN_MB APM_DISK_CHECK APM_LOCK_TIMEOUT APM_HISTORY_MAX_LINES)
 declare -A _APM_CFG_ENV_SET=()
 for _apm_cfg_key in "${_APM_CFG_KEYS[@]}"; do
     [ -n "${!_apm_cfg_key+x}" ] && _APM_CFG_ENV_SET["$_apm_cfg_key"]=1
@@ -86,6 +86,7 @@ APM_DOWNLOAD_ENGINE="${APM_DOWNLOAD_ENGINE:-auto}"
 APM_REPO_MAX_AGE="${APM_REPO_MAX_AGE:-86400}"
 APM_CACHE_MAX_MB="${APM_CACHE_MAX_MB:-2048}"
 APM_DISK_MARGIN_MB="${APM_DISK_MARGIN_MB:-64}"
+APM_HISTORY_MAX_LINES="${APM_HISTORY_MAX_LINES:-10000}"
 
 # 离线模式（APM_NO_AUTO_UPDATE=1）：install/upgrade/ssinstall/ssaudit 等命令
 # 不再主动联网——不获取索引/服务配置，也不下载缺失的 deb，只用本地已有的
@@ -293,6 +294,9 @@ apm_detect_arch() {
     esac
 }
 APM_ARCH="${APM_ARCH:-$(apm_detect_arch)}"
+case "$APM_ARCH" in
+    loongarch64) APM_ARCH=loong64 ;;
+esac
 
 # 星火商店 APM 仓库目录名（aptss 中 STORE_URL 的取值）
 apm_repo_dir_name() {
