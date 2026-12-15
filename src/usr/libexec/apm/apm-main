@@ -98,6 +98,8 @@ Usage:
   hold / unhold <包>...  锁定 / 解锁软件包版本
   policy <包>...         查看已安装/候选版本
   depends / rdepends <包>...  查看依赖 / 被依赖
+  check                  检查已安装包的依赖、冲突与推荐包状态
+  log / history [条数]   查看包操作历史
   download <包>...       下载软件包到当前目录
   clean                  清理下载缓存
   migrate                从旧版管理环境迁移到原生包管理
@@ -109,6 +111,8 @@ Usage:
 
   install 选项:
     --force-outside-paths  允许包写入自身目录之外（高风险，默认拒绝）
+    --no-install-recommends / --install-recommends
+                           是否自动安装 Recommends（默认安装）
 
   amber / xmp360 / bronya / snowflake  彩蛋功能
 
@@ -161,6 +165,8 @@ Advanced commands:
   hold / unhold <pkg>...    Hold / unhold package versions
   policy <pkg>...           Show installed/candidate versions
   depends / rdepends <pkg>...  Show dependencies / reverse dependencies
+  check                     Check installed dependencies, conflicts and recommends
+  log / history [N]         Show package operation history
   download <pkg>...         Download packages to the current directory
   clean                     Clean download cache
   migrate                   Migrate from the legacy management environment
@@ -172,6 +178,8 @@ Advanced commands:
 
   install options:
     --force-outside-paths   Allow writing outside the package directory (risky; refused by default)
+    --no-install-recommends / --install-recommends
+                           Install Recommends automatically (default: yes)
 
   amber / xmp360 / bronya / snowflake   Easter eggs
 
@@ -988,6 +996,16 @@ case "$1" in
     rdepends)
         shift
         apm_cmd_rdepends "$@"
+        exit $?
+        ;;
+    check)
+        shift
+        apm_cmd_check "$@"
+        exit $?
+        ;;
+    log | history)
+        shift
+        apm_cmd_log "$@"
         exit $?
         ;;
     download)

@@ -158,10 +158,160 @@ _apm_ver_satisfies() { # version op required
     esac
 }
 
+# 解析一个关系项（可能带版本约束）：输出 name<TAB>op<TAB>req
+_apm_rel_parse_item() { # item
+    local item="$1" name op="" req="" c ver_re='\(([^)]*)\)'
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [ -n "$item" ] || return 1
+    name="${item%%(*}"
+    name="${name%%:*}"
+    name="${name#"${name%%[![:space:]]*}"}"
+    name="${name%"${name##*[![:space:]]}"}"
+    if [[ "$item" =~ $ver_re ]]; then
+        c="${BASH_REMATCH[1]}"
+        op="$(printf '%s' "$c" | awk '{print $1}')"
+        req="$(printf '%s' "$c" | awk '{print $2}')"
+    fi
+    [ -n "$name" ] || return 1
+    printf '%s\t%s\t%s\n' "$name" "$op" "$req"
+}
+
+# Provides 字段里是否有满足 target (op req) 的虚拟包声明
+_apm_provides_satisfies() { # provides字段 target op req
+    local field="$1" target="$2" op="$3" req="$4" item parsed name p_op p_req
+    local IFS=','
+    [ -n "$field" ] && [ -n "$target" ] || return 1
+    for item in $field; do
+        parsed="$(_apm_rel_parse_item "$item")" || continue
+        IFS=$'\t' read -r name p_op p_req <<< "$parsed"
+        [ "$name" = "$target" ] || continue
+        if [ -z "$op" ] && [ -z "$req" ]; then
+            return 0
+        fi
+        [ -n "$p_req" ] || continue
+        _apm_ver_satisfies "$p_req" "$op" "$req" && return 0
+    done
+    return 1
+}
+
+# 已安装包中是否有 Provides 满足 target 的
+_apm_db_provider_satisfies() { # target op req
+    local d field
+    for d in $(apm_db_list); do
+        field="$(apm_db_provides "$d")"
+        [ -n "$field" ] || continue
+        _apm_provides_satisfies "$field" "$1" "$2" "$3" && return 0
+    done
+    return 1
+}
+
+# 仓库中提供 target 的包（返回第一个可满足的包名）
+_apm_repo_provider_pkg() { # target op req
+    local p field
+    for p in $(apm_repo_names); do
+        [ -n "$p" ] || continue
+        [ "$p" = "$1" ] && continue
+        field="$(apm_repo_provides "$p")"
+        [ -n "$field" ] || continue
+        if _apm_provides_satisfies "$field" "$1" "$2" "$3"; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 一个已安装包是否满足 name (op req)；支持 Provides
+_apm_installed_pkg_satisfies() { # name op req
+    local name="$1" op="$2" req="$3"
+    [ "$name" = "apm" ] && return 0
+    if apm_db_installed "$name" &&
+       _apm_ver_satisfies "$(apm_db_version "$name")" "$op" "$req"; then
+        return 0
+    fi
+    _apm_db_provider_satisfies "$name" "$op" "$req"
+}
+
+# 一个依赖项（可能带 | 替代）是否已满足（只看已安装包/已安装 Provides）
+_apm_dep_item_satisfied() { # item
+    local item="$1" alt parsed name op req
+    local -a alts=()
+    IFS='|' read -ra alts <<< "$item"
+    for alt in "${alts[@]}"; do
+        parsed="$(_apm_rel_parse_item "$alt")" || continue
+        IFS=$'\t' read -r name op req <<< "$parsed"
+        [ -n "$name" ] || continue
+        _apm_installed_pkg_satisfies "$name" "$op" "$req" && return 0
+    done
+    return 1
+}
+
+# 一段 Depends/Pre-Depends 是否全部满足（只看已安装包/Provides）
+_apm_deps_satisfied() { # deps
+    local deps="$1" item
+    local -a items=()
+    [ -n "$deps" ] || return 0
+    IFS=',' read -ra items <<< "$deps"
+    for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ -n "$item" ] || continue
+        _apm_dep_item_satisfied "$item" || return 1
+    done
+    return 0
+}
+
+# 找安装包与某个 Conflicts/Breaks 字段冲突的已安装包；每行输出 "包名<TAB>冲突名"
+_apm_conflicts_with_installed() { # 安装包 Conflicts/Breaks字段
+    local pkg="$1" field="$2" item alt parsed name op req q field_provides
+    local -a items=() alts=()
+    [ -n "$field" ] || return 1
+    IFS=',' read -ra items <<< "$field"
+    for item in "${items[@]}"; do
+        IFS='|' read -ra alts <<< "$item"
+        for alt in "${alts[@]}"; do
+            parsed="$(_apm_rel_parse_item "$alt")" || continue
+            IFS=$'\t' read -r name op req <<< "$parsed"
+            [ -n "$name" ] || continue
+            for q in $(apm_db_list); do
+                [ "$q" = "$pkg" ] && continue
+                if [ "$q" = "$name" ] &&
+                   _apm_ver_satisfies "$(apm_db_version "$q")" "$op" "$req"; then
+                    printf '%s\t%s\n' "$q" "$name"
+                    continue
+                fi
+                field_provides="$(apm_db_provides "$q")"
+                [ -n "$field_provides" ] || continue
+                if _apm_provides_satisfies "$field_provides" "$name" "$op" "$req"; then
+                    printf '%s\t%s\n' "$q" "$name"
+                fi
+            done
+        done
+    done
+}
+
+# 安装前检查 Conflicts/Breaks 是否与已安装包冲突
+_apm_install_check_conflicts() { # 包名 Conflicts Breaks
+    local pkg="$1" conflicts="$2" breaks="$3" hits label field
+    for label in Conflicts Breaks; do
+        if [ "$label" = "Conflicts" ]; then field="$conflicts"; else field="$breaks"; fi
+        [ -n "$field" ] || continue
+        hits="$(_apm_conflicts_with_installed "$pkg" "$field")"
+        if [ -n "$hits" ]; then
+            log.error "$(printf "$(apm_t "%s 与以下已安装包冲突（%s），已拒绝安装：" "%s conflicts with installed package(s) (%s); installation refused:")" "$pkg" "$label")"
+            printf '%s\n' "$hits" | sed 's/^/    /' >&2
+            log.error "$(apm_t "请先卸载冲突的包后重试" "Remove the conflicting package(s) first")"
+            return 1
+        fi
+    done
+    return 0
+}
+
 # 解析一个依赖项（可能带 | 替代项），返回需要安装的包名；无法满足返回 1
 _APM_RESOLVE_FAILED=0
 _apm_resolve_dep_item() { # 依赖项
-    local item="$1" alt name op req ver
+    local item="$1" alt name op req ver provider
     local -a alts=()
     local IFS='|'
     # shellcheck disable=SC2206
@@ -205,12 +355,22 @@ _apm_resolve_dep_item() { # 依赖项
             continue
         fi
 
+        # 已安装包的 Provides 可以满足虚拟包
+        if _apm_db_provider_satisfies "$name" "$op" "$req"; then
+            return 0
+        fi
+
         if apm_repo_has_pkg "$name"; then
             ver="$(apm_repo_version "$name")"
             if _apm_ver_satisfies "$ver" "$op" "$req"; then
                 apm_resolve_pkg "$name" || return 1
                 return 0
             fi
+        fi
+        provider="$(_apm_repo_provider_pkg "$name" "$op" "$req")"
+        if [ -n "$provider" ]; then
+            apm_resolve_pkg "$provider" || return 1
+            return 0
         fi
     done
     log.error "$(apm_t "无法满足依赖: $item" "Unable to satisfy dependency: $item")"
@@ -239,6 +399,7 @@ declare -A _APM_RESOLVE_EXPLICIT=()
 _APM_RESOLVE_ORDER=()
 apm_resolve_pkg() { # 包名
     local pkg="$1"
+    local recs
     [ -n "$pkg" ] || return 0
     [ "${_APM_RESOLVE_SEEN[$pkg]:-0}" = "1" ] && return 0
     _APM_RESOLVE_SEEN[$pkg]=1
@@ -249,6 +410,55 @@ apm_resolve_pkg() { # 包名
     _apm_resolve_dep_list "$predeps" || return 1
     _apm_resolve_dep_list "$deps" || return 1
     _APM_RESOLVE_ORDER+=("$pkg")
+    if [ "${APM_INSTALL_RECOMMENDS:-1}" = "1" ]; then
+        recs="$(apm_repo_recommends "$pkg" "$want")"
+        [ -n "$recs" ] && _apm_resolve_recommends "$recs"
+    fi
+    return 0
+}
+
+# 尽力解析 Recommends：缺包或依赖装不上时只提示，不使整个安装失败。
+_apm_resolve_recommends() { # Recommends 字段
+    local deps="$1" item alt parsed name op req ver provider saved_failed
+    local -a items=() alts=()
+    [ -n "$deps" ] || return 0
+    IFS=',' read -ra items <<< "$deps"
+    for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ -n "$item" ] || continue
+        # 任一替代已经满足就不需要装
+        _apm_dep_item_satisfied "$item" && continue
+        IFS='|' read -ra alts <<< "$item"
+        for alt in "${alts[@]}"; do
+            parsed="$(_apm_rel_parse_item "$alt")" || continue
+            IFS=$'\t' read -r name op req <<< "$parsed"
+            [ -n "$name" ] || continue
+            [ "$name" = "apm" ] && break
+            if apm_db_installed "$name" &&
+               _apm_ver_satisfies "$(apm_db_version "$name")" "$op" "$req"; then
+                break
+            fi
+            if apm_repo_has_pkg "$name"; then
+                ver="$(apm_repo_version "$name")"
+                if _apm_ver_satisfies "$ver" "$op" "$req"; then
+                    saved_failed="${_APM_RESOLVE_FAILED:-0}"
+                    if apm_resolve_pkg "$name"; then
+                        break
+                    fi
+                    _APM_RESOLVE_FAILED="$saved_failed"
+                fi
+            fi
+            provider="$(_apm_repo_provider_pkg "$name" "$op" "$req")"
+            if [ -n "$provider" ]; then
+                saved_failed="${_APM_RESOLVE_FAILED:-0}"
+                if apm_resolve_pkg "$provider"; then
+                    break
+                fi
+                _APM_RESOLVE_FAILED="$saved_failed"
+            fi
+        done
+    done
     return 0
 }
 
@@ -627,6 +837,70 @@ _apm_txn_rollback() {
     return 0
 }
 
+apm_batch_begin() {
+    [ -n "${APM_BATCH_DIR:-}" ] && return 0
+    local d
+    d="$(mktemp -d "$APM_STATE_DIR/.batch.XXXXXX" 2>/dev/null)" || {
+        log.error "$(apm_t "无法创建批量事务目录" "Unable to create batch transaction directory")"
+        return 1
+    }
+    if ! mkdir -p "$d/committed" 2>/dev/null || ! : > "$d/events" 2>/dev/null; then
+        rm -rf -- "$d"
+        log.error "$(apm_t "无法初始化批量事务目录" "Unable to initialize batch transaction directory")"
+        return 1
+    fi
+    APM_BATCH_DIR="$d"
+    export APM_BATCH_DIR
+    return 0
+}
+
+apm_batch_commit() {
+    [ -n "${APM_BATCH_DIR:-}" ] || return 0
+    local d="$APM_BATCH_DIR" line
+    if [ -s "$d/events" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && apm_history_append "$line"
+        done < "$d/events"
+    fi
+    rm -rf -- "$d" 2>/dev/null || true
+    unset APM_BATCH_DIR
+    return 0
+}
+
+apm_batch_rollback() {
+    [ -n "${APM_BATCH_DIR:-}" ] || return 0
+    local d="$APM_BATCH_DIR" t failed=0
+    log.warn "$(apm_t "批量操作未完成，正在回滚整批已安装/升级的软件包..." "Batch operation did not finish; rolling back the whole batch...")"
+    for t in $(ls -1dt "$d"/committed/* 2>/dev/null); do
+        [ -d "$t" ] || continue
+        _apm_txn_rollback_dir "$t" || failed=1
+    done
+    if [ "$failed" = "1" ]; then
+        log.error "$(printf "$(apm_t "批量回滚未完全成功，备份保留在 %s" "Batch rollback did not fully succeed; backup kept in %s")" "$d")"
+        return 1
+    fi
+    rm -rf -- "$d" 2>/dev/null || true
+    unset APM_BATCH_DIR
+    log.info "$(apm_t "已回滚整批操作" "The whole batch was rolled back")"
+    return 0
+}
+
+apm_batch_on_exit() {
+    [ -n "${APM_BATCH_DIR:-}" ] || return 0
+    apm_batch_rollback || true
+}
+
+_apm_history_record() { # 动作 包名 旧版本 新版本
+    local line
+    line="$(printf '%s\t%s\t%s\t%s\t%s' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$2" "${3:--}" "${4:--}")"
+    if [ -n "${APM_BATCH_DIR:-}" ] && [ -d "$APM_BATCH_DIR" ]; then
+        printf '%s\n' "$line" >> "$APM_BATCH_DIR/events"
+    else
+        apm_history_append "$line"
+    fi
+}
+
 _apm_txn_commit() {
     _APM_TXN_ACTIVE=0
     trap - EXIT INT TERM HUP 2>/dev/null || true
@@ -640,6 +914,16 @@ _apm_txn_commit() {
     : > "$tdir/committed" 2>/dev/null || true
     if [ -n "$staged" ]; then rm -rf -- "$staged" "$staged.list" 2>/dev/null || true; fi
     if [ -n "$listfile" ]; then rm -f -- "$listfile" 2>/dev/null || true; fi
+    if [ -n "${APM_BATCH_DIR:-}" ] && [ -d "$APM_BATCH_DIR" ]; then
+        local n=0 bpath
+        while [ -e "$APM_BATCH_DIR/committed/$n" ]; do n=$((n + 1)); done
+        bpath="$APM_BATCH_DIR/committed/$n"
+        if ! mv -f -- "$tdir" "$bpath" 2>/dev/null; then
+            log.error "$(printf "$(apm_t "无法把事务备份移入批量事务目录: %s" "Unable to move transaction backup into the batch directory: %s")" "$tdir")"
+            return 1
+        fi
+        return 0
+    fi
     rm -rf -- "$tdir/backup" 2>/dev/null || true
     rm -rf -- "$tdir" 2>/dev/null || true
     return 0
@@ -647,7 +931,7 @@ _apm_txn_commit() {
 
 # 回滚上次被 kill -9/断电打断、没走完收尾的安装事务
 apm_txn_recover() {
-    local d pkg staged listfile
+    local d pkg staged listfile bd bt failed
     [ -d "$APM_STATE_DIR" ] || return 0
     for d in "$APM_STATE_DIR"/.txn.*; do
         [ -d "$d" ] || continue
@@ -664,6 +948,22 @@ apm_txn_recover() {
         log.warn "$(printf "$(apm_t "发现上次未完成的安装（%s），正在回滚..." "Found an unfinished installation of %s; rolling back...")" "${pkg:-?}")"
         _apm_txn_rollback_dir "$d"
         log.info "$(apm_t "上次的残留已回滚" "The previous leftovers have been rolled back")"
+    done
+    # 批量事务：已经单包提交、但整批还没提交完就中断，需要把整批都回滚
+    for bd in "$APM_STATE_DIR"/.batch.*; do
+        [ -d "$bd" ] || continue
+        log.warn "$(apm_t "发现上次未完成的批量操作，正在回滚整批..." "Found an unfinished batch operation; rolling back the whole batch...")"
+        failed=0
+        for bt in $(ls -1dt "$bd"/committed/* 2>/dev/null); do
+            [ -d "$bt" ] || continue
+            _apm_txn_rollback_dir "$bt" || failed=1
+        done
+        if [ "$failed" = "1" ]; then
+            log.error "$(printf "$(apm_t "批量回滚未完全成功，备份保留在 %s" "Batch rollback did not fully succeed; backup kept in %s")" "$bd")"
+        else
+            rm -rf -- "$bd" 2>/dev/null || true
+            log.info "$(apm_t "上次的批量残留已回滚" "The previous batch leftovers have been rolled back")"
+        fi
     done
     # 没有事务引用的 staging 目录：解包途中被 kill -9 留下的孤儿
     for d in "$APM_STATE_DIR"/.stage.*; do
@@ -857,6 +1157,7 @@ apm_install_deb() {
         return 1
     }
     local version arch depends isize ctl_pkg
+    local predeps provides conflicts breaks replaces recommends suggests
     ctl_pkg="$(apm_deb_control_field "$deb" Package)"
     if [ -n "$ctl_pkg" ] && [ "$ctl_pkg" != "$pkg" ]; then
         log.error "$(apm_t "deb 内包名（$ctl_pkg）与请求的包名（$pkg）不一致" "Package name in deb ($ctl_pkg) does not match requested package ($pkg)")"
@@ -865,11 +1166,26 @@ apm_install_deb() {
     version="$(apm_deb_control_field "$deb" Version)"
     arch="$(apm_deb_control_field "$deb" Architecture)"
     depends="$(apm_deb_control_field "$deb" Depends)"
+    predeps="$(apm_deb_control_field "$deb" Pre-Depends)"
+    provides="$(apm_deb_control_field "$deb" Provides)"
+    conflicts="$(apm_deb_control_field "$deb" Conflicts)"
+    breaks="$(apm_deb_control_field "$deb" Breaks)"
+    replaces="$(apm_deb_control_field "$deb" Replaces)"
+    recommends="$(apm_deb_control_field "$deb" Recommends)"
+    suggests="$(apm_deb_control_field "$deb" Suggests)"
     isize="$(apm_deb_control_field "$deb" Installed-Size)"
     [ -n "$version" ] || {
         log.error "$(apm_t "$pkg: 无法读取版本号" "$pkg: cannot read version")"
         return 1
     }
+    case "$arch" in
+        "" | all | "$APM_ARCH") ;;
+        *)
+            log.error "$(printf "$(apm_t "%s 的架构 %s 与当前架构 %s 不兼容" "%s has architecture %s, which is incompatible with the current architecture %s")" \
+                "$pkg" "$arch" "$APM_ARCH")"
+            return 1
+            ;;
+    esac
 
     log.info "$(printf "$(apm_tk install.installing "安装 %s %s" "Installing %s %s")" "$pkg" "$version")"
 
@@ -878,7 +1194,9 @@ apm_install_deb() {
     local rc=0
     (
         _apm_install_deb_transaction "$deb" "$pkg" "$auto" "$mode" "$force_outside" \
-            "$version" "$arch" "$depends" "$isize"
+            "$version" "$arch" "$depends" "$isize" \
+            "$predeps" "$provides" "$conflicts" "$breaks" \
+            "$replaces" "$recommends" "$suggests"
     )
     rc=$?
 
@@ -893,9 +1211,11 @@ apm_install_deb() {
 }
 
 # 事务内的完整安装流程（在子 shell 里运行，见 apm_install_deb）
-_apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架构 依赖 大小
+_apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架构 依赖 大小 预依赖 Provides Conflicts Breaks Replaces Recommends Suggests
     local deb="$1" pkg="$2" auto="$3" mode="$4" force_outside="$5"
     local version="$6" arch="$7" depends="$8" isize="$9"
+    local predeps="${10}" provides="${11}" conflicts="${12}" breaks="${13}"
+    local replaces="${14}" recommends="${15}" suggests="${16}"
     local staging="" listfile="" violations is_base=0 old_version=""
     local pkgdir dbdir sha=""
     # EXIT trap 执行时函数的 local 变量已经失效，staging 路径必须放在全局变量里，
@@ -954,6 +1274,9 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     # 空间预检放在事务之前：不够就直接报错，不写系统
     _apm_check_install_space "$staging" "$pkg" "$is_base" || return 1
 
+    # Conflicts/Breaks 与已安装包（含本批已安装的前序包）冲突时拒绝
+    _apm_install_check_conflicts "$pkg" "$conflicts" "$breaks" || return 1
+
     # 从这里开始事务：下面任何一步失败，EXIT trap 都会把系统恢复原样。
     _apm_txn_begin "$pkg" "$staging" "$listfile" || return 1
 
@@ -1011,12 +1334,15 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
         return 1
     }
     apm_db_write_status "$pkg" "$version" "$arch" "$depends" "$isize" \
-        "$(basename "$deb")" "$sha" "$auto" "0" || {
+        "$(basename "$deb")" "$sha" "$auto" "0" \
+        "$predeps" "$provides" "$conflicts" "$breaks" \
+        "$replaces" "$recommends" "$suggests" || {
         log.error "$(apm_t "$pkg: 写入数据库失败" "$pkg: failed to write database")"
         return 1
     }
 
-    _apm_txn_commit
+    _apm_txn_commit || return 1
+    _apm_history_record "$mode" "$pkg" "$old_version" "$version"
     return 0
 }
 
@@ -1422,16 +1748,17 @@ _apm_install_confirm() { # total assume_yes
 apm_order_local_debs() { # 本地 deb 路径...
     local -a input=("$@") remaining=() result=()
     local -A dep_map=() path_map=()
-    local p pkg deps name q dep found
+    local p pkg deps predeps name q dep found
     for p in "${input[@]}"; do
         pkg="$(apm_deb_control_field "$p" Package)"
         [ -n "$pkg" ] || {
             log.error "$(printf "$(apm_t "无法从本地 deb 读取包名: %s" "Cannot read package name from local deb: %s")" "$p")"
             return 1
         }
+        predeps="$(apm_deb_control_field "$p" Pre-Depends)"
         deps="$(apm_deb_control_field "$p" Depends)"
         path_map["$pkg"]="$p"
-        dep_map["$pkg"]="$deps"
+        dep_map["$pkg"]="$predeps,$deps"
         remaining+=("$pkg")
     done
     while [ ${#remaining[@]} -gt 0 ]; do
@@ -1472,12 +1799,15 @@ apm_cmd_install() {
     local -a packages=()
     APM_REINSTALL="${APM_REINSTALL:-0}"
     APM_FORCE_OUTSIDE="${APM_FORCE_OUTSIDE:-0}"
+    APM_INSTALL_RECOMMENDS="${APM_INSTALL_RECOMMENDS:-1}"
     while [ $# -gt 0 ]; do
         case "$1" in
             -y | --yes) assume_yes=1 ;;
             --auto) auto=1 ;;
             --force-outside-paths | --force) force_outside=1 ;;
             --reinstall) APM_REINSTALL=1 ;;
+            --no-install-recommends) APM_INSTALL_RECOMMENDS=0 ;;
+            --install-recommends) APM_INSTALL_RECOMMENDS=1 ;;
             --)
                 shift
                 while [ $# -gt 0 ]; do packages+=("$1"); shift; done
@@ -1608,14 +1938,18 @@ apm_cmd_install() {
             done
             _apm_install_confirm "${#local_debs[@]}" "$assume_yes" || return 1
         fi
+        apm_batch_begin || return 1
+        trap 'apm_batch_on_exit' EXIT
         for p in "${local_debs[@]}"; do
-            local pkg deps
+            local pkg deps predeps
             pkg="$(apm_deb_control_field "$p" Package)"
             [ -n "$pkg" ] || {
                 log.error "$(apm_t "无法从 $p 读取包名" "Cannot read package name from $p")"
                 return 1
             }
+            predeps="$(apm_deb_control_field "$p" Pre-Depends)"
             deps="$(apm_deb_control_field "$p" Depends)"
+            [ -z "$predeps" ] || apm_install_dep_string "$predeps" 1 || return 1
             apm_install_dep_string "$deps" 1 || return 1
             local mode="install"
             apm_db_installed "$pkg" && mode="upgrade"
@@ -1719,6 +2053,10 @@ apm_cmd_install() {
             return 1
         fi
 
+        if [ -z "${APM_BATCH_DIR:-}" ]; then
+            apm_batch_begin || return 1
+            trap 'apm_batch_on_exit' EXIT
+        fi
         APM_DL_TASK_INDEX=0
         for p in "${_APM_RESOLVE_ORDER[@]}"; do
             local p_auto=1 p_rc=0
@@ -1734,8 +2072,16 @@ apm_cmd_install() {
         done
     fi
 
-    apm_run_triggers
+    if [ -n "${APM_BATCH_DIR:-}" ]; then
+        if [ "$any_failed" = "0" ]; then
+            apm_batch_commit
+        else
+            apm_batch_rollback
+        fi
+        trap - EXIT
+    fi
     [ "$any_failed" = "0" ] || return 1
+    apm_run_triggers
     apm_cache_prune
     return 0
 }
@@ -1875,7 +2221,7 @@ _apm_remove_leftover() { # 包名
 
 apm_remove_pkg() { # 包名 [force]
     local pkg="$1" force="${2:-0}"
-    local pkgdir
+    local pkgdir oldver
     pkgdir="$(apm_pkg_root "$pkg")"
     if ! apm_db_installed "$pkg"; then
         # 没记录但目录还在：安装失败留下的垃圾，删掉它而不是报“未安装”
@@ -1897,6 +2243,7 @@ apm_remove_pkg() { # 包名 [force]
     fi
 
     log.info "$(printf "$(apm_tk remove.removing "卸载 %s" "Removing %s")" "$pkg")"
+    oldver="$(apm_db_version "$pkg")"
 
     # 绝大多数包的文件都在自己的包目录里，直接 rm -rf 即可；
     # 只有 --force-outside-paths / addons 等越界文件才需要逐个判断共享。
@@ -1960,6 +2307,7 @@ apm_remove_pkg() { # 包名 [force]
     done < <(apm_home_dirs)
 
     apm_db_remove "$pkg"
+    apm_history_add remove "$pkg" "$oldver" "-"
     return 0
 }
 
@@ -2227,9 +2575,12 @@ apm_cmd_autoremove() {
 # ---------------------------------------------------------------------------
 apm_cmd_upgrade() {
     local -a only=()
+    APM_INSTALL_RECOMMENDS="${APM_INSTALL_RECOMMENDS:-1}"
     while [ $# -gt 0 ]; do
         case "$1" in
             -y | --yes) ;;
+            --no-install-recommends) APM_INSTALL_RECOMMENDS=0 ;;
+            --install-recommends) APM_INSTALL_RECOMMENDS=1 ;;
             *) only+=("$1") ;;
         esac
         shift
@@ -2294,6 +2645,8 @@ apm_cmd_upgrade() {
         log.error "$(apm_t "下载失败，未升级任何软件包" "Download failed; no packages were upgraded")"
         return 1
     fi
+    apm_batch_begin || return 1
+    trap 'apm_batch_on_exit' EXIT
     APM_DL_TASK_INDEX=0
     for p in "${_APM_RESOLVE_ORDER[@]}"; do
         local up_rc=0
@@ -2306,8 +2659,16 @@ apm_cmd_upgrade() {
         fi
         [ "$up_rc" -ne 0 ] && any_failed=1
     done
-    apm_run_triggers
+    if [ -n "${APM_BATCH_DIR:-}" ]; then
+        if [ "$any_failed" = "0" ]; then
+            apm_batch_commit
+        else
+            apm_batch_rollback
+        fi
+        trap - EXIT
+    fi
     [ "$any_failed" = "0" ] || return 1
+    apm_run_triggers
     apm_cache_prune
     return 0
 }
@@ -2612,6 +2973,77 @@ apm_cmd_download() {
         dl_rc=$?
         [ "$dl_rc" -eq 0 ] || return "$dl_rc"
         apm_dl_plan_account "$dest"
+    done
+}
+
+apm_cmd_check() {
+    local p field deps hits label
+    local missing=0 conflicts=0 recommends_missing=0
+    local -a items=()
+    for p in $(apm_db_list); do
+        deps="$(apm_db_pre_depends "$p")"
+        if [ -n "$deps" ] && ! _apm_deps_satisfied "$deps"; then
+            log.error "$(printf "$(apm_t "%s: Pre-Depends 不满足: %s" "%s: Pre-Depends not satisfied: %s")" "$p" "$deps")"
+            missing=1
+        fi
+        deps="$(apm_db_depends "$p")"
+        if [ -n "$deps" ] && ! _apm_deps_satisfied "$deps"; then
+            log.error "$(printf "$(apm_t "%s: 依赖不满足: %s" "%s: dependency not satisfied: %s")" "$p" "$deps")"
+            missing=1
+        fi
+        for label in Conflicts Breaks; do
+            if [ "$label" = "Conflicts" ]; then
+                field="$(apm_db_conflicts "$p")"
+            else
+                field="$(apm_db_breaks "$p")"
+            fi
+            [ -n "$field" ] || continue
+            hits="$(_apm_conflicts_with_installed "$p" "$field")"
+            if [ -n "$hits" ]; then
+                log.error "$(printf "$(apm_t "%s 声明了冲突（%s），但相关包已安装：" "%s declares a conflict (%s), but the package(s) are installed:")" "$p" "$label")"
+                printf '%s\n' "$hits" | sed 's/^/    /' >&2
+                conflicts=1
+            fi
+        done
+        field="$(apm_db_recommends "$p")"
+        if [ -n "$field" ]; then
+            IFS=',' read -ra items <<< "$field"
+            for deps in "${items[@]}"; do
+                deps="${deps#"${deps%%[![:space:]]*}"}"
+                deps="${deps%"${deps##*[![:space:]]}"}"
+                [ -n "$deps" ] || continue
+                if ! _apm_dep_item_satisfied "$deps"; then
+                    log.warn "$(printf "$(apm_t "%s: 推荐包未安装: %s" "%s: recommended package not installed: %s")" "$p" "$deps")"
+                    recommends_missing=1
+                fi
+            done
+        fi
+    done
+    if [ "$missing" = "0" ] && [ "$conflicts" = "0" ]; then
+        log.info "$(apm_t "依赖关系和冲突检查通过" "Dependency and conflict checks passed")"
+    else
+        log.error "$(apm_t "发现依赖或冲突问题，请先修复" "Dependency/conflict problems were found; fix them first")"
+    fi
+    [ "$recommends_missing" = "0" ] ||
+        log.info "$(apm_t "缺少的推荐包不影响包完整性，但可能缺少可选功能" "Missing recommended packages do not affect package integrity, but optional features may be unavailable")"
+    [ "$missing" = "0" ] && [ "$conflicts" = "0" ]
+}
+
+apm_cmd_log() {
+    local n=50 f
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            '' | *[!0-9]*) die "$(apm_t "用法: apm log [显示条数]" "Usage: apm log [number of entries]")" ;;
+            *) n="$1" ;;
+        esac
+    fi
+    f="$(apm_history_file)"
+    if [ ! -s "$f" ]; then
+        log.info "$(apm_t "暂无操作历史" "No operation history yet")"
+        return 0
+    fi
+    tail -n "$n" -- "$f" | while IFS=$'\t' read -r ts action pkg old new; do
+        printf '%s  %-10s %-30s %s -> %s\n' "$ts" "$action" "$pkg" "$old" "$new"
     done
 }
 

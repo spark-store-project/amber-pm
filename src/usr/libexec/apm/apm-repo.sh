@@ -568,6 +568,13 @@ apm_repo_versions() { # pkg
 
 apm_repo_version() { apm_repo_field "$1" Version "${2:-}"; }
 apm_repo_depends() { apm_repo_field "$1" Depends "${2:-}"; }
+apm_repo_pre_depends() { apm_repo_field "$1" Pre-Depends "${2:-}"; }
+apm_repo_provides() { apm_repo_field "$1" Provides "${2:-}"; }
+apm_repo_conflicts() { apm_repo_field "$1" Conflicts "${2:-}"; }
+apm_repo_breaks() { apm_repo_field "$1" Breaks "${2:-}"; }
+apm_repo_replaces() { apm_repo_field "$1" Replaces "${2:-}"; }
+apm_repo_recommends() { apm_repo_field "$1" Recommends "${2:-}"; }
+apm_repo_suggests() { apm_repo_field "$1" Suggests "${2:-}"; }
 apm_repo_arch() { apm_repo_field "$1" Architecture "${2:-}"; }
 apm_repo_filename() { apm_repo_field "$1" Filename "${2:-}"; }
 apm_repo_sha256() { apm_repo_field "$1" SHA256 "${2:-}"; }

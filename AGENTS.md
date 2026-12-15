@@ -52,6 +52,8 @@ sudo apm remove <包>...         # 卸载
 sudo apm upgrade                # 升级所有可升级包
 sudo apm autoremove             # 清理不再需要的依赖
 sudo apm autoremove --bases     # 回收没有被任何已安装包使用的 base 环境
+apm check                       # 检查已安装包的依赖、冲突与推荐包状态
+apm log [条数]                  # 查看安装/升级/卸载历史
 apm list [--installed|--upgradable|--manual-installed|--all-versions]
 apm search <关键词>
 apm show / policy / depends / rdepends <包>
@@ -69,6 +71,7 @@ apm clean
 /var/lib/apm/apm-conf/db/<包名>/files.list 安装的文件清单（绝对路径，一行一个）
 /var/lib/apm/apm-conf/lists/            仓库索引、aptss 服务配置缓存
 /var/lib/apm/apm-conf/cache/            下载的 deb 缓存
+/var/lib/apm/apm-conf/history.log        包操作历史（时间、动作、包名、旧/新版本）
 /var/lib/apm/apm/files/                 宿主侧的运行脚本（ace-run 等）
 ```
 
@@ -112,6 +115,12 @@ apm clean
 - 越界路径默认拒绝安装，确认可信后用 `--force-outside-paths`。
 - 数据库/索引/缓存在 `apm-conf` 下，和软件包目录分开；早期 2.0.x 的旧布局
   （`db`/`lists`/`cache` 直接在 `/var/lib/apm` 下）会在安装/升级时自动迁移。
+- 关系字段：支持 `Depends`、`Pre-Depends`（含版本约束和 `|` 替代）、`Provides`
+  虚拟包；安装前会检查 `Conflicts`/`Breaks` 与已安装包（及本批前序包）的冲突；
+  `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`Replaces`/
+  `Suggests` 会被记录。`apm check` 检查已安装包的依赖/冲突并报告缺失的 Recommends。
+- 安装和升级支持**整批事务**（`.batch.*`）：整批中任何包安装失败都会回滚本批已安装/
+  升级的包；`apm log` 查看持久化历史。remove 仍是逐包执行，失败后重试会继续清理。
 
 ### 2.3 仓库与 aptss 兼容
 

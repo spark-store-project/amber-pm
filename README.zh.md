@@ -135,6 +135,11 @@ APM_LOCK_TIMEOUT=0
 - 作为依赖自动安装的 base 在没人依赖时，普通 `apm autoremove` 就会回收；
   `apm autoremove --bases` 额外回收手动安装（Auto=0）且没有被任何已安装包引用的
   base（检查 Depends、应用 info、addons 注册和运行中的 overlay）。
+- 依赖关系支持 `Provides` 虚拟包、`Conflicts`/`Breaks` 冲突检查、`Pre-Depends`；
+  `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`apm check`
+  检查已安装包的依赖/冲突并报告缺失的推荐包。
+- 安装/升级使用整批事务：整批中任一步失败都会回滚本批已安装/升级的包；
+  `apm log` 可查看持久化的安装/升级/卸载历史（`apm-conf/history.log`）。
 - `apm ssinstall`/`apm ssaudit` 会先把 deb 复制到 `/var/lib/apm/.ssinstall.*`
   （root 0700/0600，磁盘而不是 tmpfs），校验和安装都只使用副本，避免校验后原文件
   被替换；副本结束即删，强杀残留由下次写操作清理。

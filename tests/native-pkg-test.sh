@@ -98,19 +98,21 @@ make_ar() { # 输出文件 "名称:路径"...
     } > "$out"
 }
 
-make_deb() { # 输出deb 包名 版本 依赖 数据目录
+make_deb() { # 输出deb 包名 版本 依赖 数据目录 [额外control行] [架构]
     local out="$1" pkg="$2" ver="$3" deps="$4" datadir="$5"
+    local extra="${6:-}" arch="${7:-all}"
     local workdir="$WORK/debs/$pkg-$ver"
     rm -rf -- "$workdir"
     mkdir -p "$workdir/control" "$workdir/data"
     {
         printf 'Package: %s\n' "$pkg"
         printf 'Version: %s\n' "$ver"
-        printf 'Architecture: all\n'
+        printf 'Architecture: %s\n' "$arch"
         printf 'Maintainer: APM Test <test@example.com>\n'
         printf 'Installed-Size: 1\n'
         [ -n "$deps" ] && printf 'Depends: %s\n' "$deps"
         printf 'Description: test package %s\n' "$pkg"
+        [ -n "$extra" ] && printf '%s\n' "$extra"
     } > "$workdir/control/control"
     tar -cJf "$workdir/control.tar.xz" -C "$workdir/control" .
     cp -a "$datadir"/. "$workdir/data"/
@@ -1411,6 +1413,84 @@ run_apm remove -y localapp localdep >/dev/null
 out="$(run_apm install -y 'fake-app=1.0' 'fake-app=2.0' 2>&1)" || true
 assert_contains "同一包名指定多个版本时采用最后一个" "$out" "采用最后指定的"
 assert_file "$(state)/fake-app" "最后指定的版本参数生效"
+
+# 20. Provides / Conflicts / Recommends / apm check
+REL_DIR="$WORK/rel"
+rm -rf "$REL_DIR"
+mkdir -p "$REL_DIR"
+rel_data() { # 包名
+    local pkg="$1" d
+    d="$(pkg_data "$pkg")"
+    mkdir -p "$d/var/lib/apm/$pkg/files/core"
+    printf '%s\n' "$pkg" > "$d/var/lib/apm/$pkg/files/core/name.txt"
+    printf '%s\n' "$d"
+}
+rel_provider_data="$(rel_data rel-provider)"
+make_deb "$REL_DIR/rel-provider_1.0_all.deb" rel-provider 1.0 "" "$rel_provider_data" \
+    "Provides: rel-virt"
+rel_consumer_data="$(rel_data rel-consumer)"
+make_deb "$REL_DIR/rel-consumer_1.0_all.deb" rel-consumer 1.0 "rel-virt" "$rel_consumer_data"
+rel_conflict_a_data="$(rel_data rel-conflict-a)"
+make_deb "$REL_DIR/rel-conflict-a_1.0_all.deb" rel-conflict-a 1.0 "" "$rel_conflict_a_data"
+rel_conflict_b_data="$(rel_data rel-conflict-b)"
+make_deb "$REL_DIR/rel-conflict-b_1.0_all.deb" rel-conflict-b 1.0 "" "$rel_conflict_b_data" \
+    "Conflicts: rel-conflict-a"
+rel_recommend_data="$(rel_data rel-recommend)"
+make_deb "$REL_DIR/rel-recommend_1.0_all.deb" rel-recommend 1.0 "" "$rel_recommend_data" \
+    "Recommends: rel-provider"
+cp "$REL_DIR"/*.deb "$REL_DIR"/*.deb.meta "$REPO/pool/"
+rebuild_repo
+run_apm update >/dev/null
+
+out="$(run_apm install -y rel-consumer)"
+assert_file "$(state)/rel-provider/files/core/name.txt" "Provides 虚拟包依赖已安装提供者"
+assert_file "$(state)/rel-consumer/files/core/name.txt" "依赖虚拟包的包已安装"
+out="$(run_apm check)"
+assert_contains "apm check 正常通过" "$out" "检查通过"
+run_apm remove -y rel-consumer rel-provider >/dev/null
+
+run_apm install -y rel-conflict-a >/dev/null
+out="$(run_apm install -y rel-conflict-b 2>&1)" || true
+assert_contains "Conflicts 与已安装包冲突时拒绝" "$out" "冲突"
+assert_no_file "$(state)/rel-conflict-b" "冲突包未安装"
+run_apm remove -y rel-conflict-a >/dev/null
+
+# 批量安装中第二个包冲突时，整批回滚（第一个包也不能留下）
+out="$(run_apm install -y rel-conflict-a rel-conflict-b 2>&1)" || true
+assert_contains "批量失败时报告冲突" "$out" "冲突"
+assert_no_file "$(state)/rel-conflict-a" "批量失败后已安装的第一个包已回滚"
+assert_no_file "$(state)/rel-conflict-b" "批量失败后第二个包未安装"
+
+# 破坏依赖后 apm check 能发现
+run_apm install -y rel-consumer >/dev/null
+rm -rf "$(state)/rel-provider" "$(state)/apm-conf/db/rel-provider"
+out="$(run_apm check 2>&1)" || true
+assert_contains "apm check 报告缺失依赖" "$out" "依赖不满足"
+run_apm remove -y rel-consumer >/dev/null
+
+out="$(run_apm install -y rel-recommend)"
+assert_file "$(state)/rel-provider/files/core/name.txt" "默认安装 Recommends"
+run_apm remove -y rel-recommend rel-provider >/dev/null
+out="$(run_apm install -y --no-install-recommends rel-recommend)"
+assert_no_file "$(state)/rel-provider" "--no-install-recommends 不安装推荐包"
+assert_file "$(state)/rel-recommend/files/core/name.txt" "不装推荐包时主包仍安装"
+run_apm remove -y rel-recommend >/dev/null
+
+# 本地 deb 的 Pre-Depends
+predep_data="$(rel_data local-predep)"
+make_deb "$REL_DIR/local-predep_1.0_all.deb" local-predep 1.0 "" "$predep_data" \
+    "Pre-Depends: localdep"
+out="$(run_apm install -y "$REL_DIR/local-predep_1.0_all.deb" "$DUP_DIR/localdep_1.0_all.deb")"
+assert_file "$(state)/localdep/files/core/dep.txt" "本地 Pre-Depends 被先安装"
+assert_file "$(state)/local-predep/files/core/name.txt" "本地预依赖包已安装"
+run_apm remove -y local-predep localdep >/dev/null
+
+out="$(run_apm install -y rel-conflict-a >/dev/null; run_apm log 20)"
+assert_contains "apm log 记录安装操作" "$out" "install"
+assert_contains "apm log 记录包名" "$out" "rel-conflict-a"
+run_apm remove -y rel-conflict-a >/dev/null
+out="$(run_apm log 20)"
+assert_contains "apm log 记录卸载操作" "$out" "remove"
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

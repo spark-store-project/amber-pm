@@ -52,6 +52,9 @@ commands=(
     'policy:查看已安装/候选版本'
     'depends:查看依赖'
     'rdepends:查看反向依赖'
+    'check:检查已安装包的依赖、冲突与推荐包状态'
+    'log:查看包操作历史'
+    'history:查看包操作历史'
     'download:下载软件包到当前目录'
     'clean:清理下载缓存'
     'migrate:从旧版管理环境迁移'
@@ -81,7 +84,7 @@ local -a pkgs
 if [[ $cur == -* ]]; then
     case $cmd in
         install | reinstall)
-            compadd -- --force-outside-paths --reinstall -y --yes
+            compadd -- --force-outside-paths --reinstall --install-recommends --no-install-recommends -y --yes
             ;;
         remove | purge | autoremove | autopurge)
             compadd -- --force -y --yes
@@ -113,7 +116,7 @@ case $cmd in
         # 只接受本地 deb（不接受在线包名）
         _files -g '*.deb'
         ;;
-    show | policy | depends | rdepends | download)
+    show | policy | depends | rdepends | check | log | history | download)
         pkgs=("${(@f)$(_apm_all_pkgs)}")
         (( ${#pkgs} )) && _describe 'package' pkgs
         ;;

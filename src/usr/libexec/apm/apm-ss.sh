@@ -124,8 +124,9 @@ _apm_ss_verify_with_refresh() { # deb
 # deb 必须是 _apm_ss_stage_deb 生成的副本，安装结束后连同目录一起删除。
 _apm_ss_install_local_deb() { # deb [force_outside]
     local deb="$1" force_outside="${2:-0}"
-    local pkg deps mode rc=0
+    local pkg deps predeps mode rc=0
     pkg="$(apm_deb_control_field "$deb" Package)"
+    predeps="$(apm_deb_control_field "$deb" Pre-Depends)"
     deps="$(apm_deb_control_field "$deb" Depends)"
     if [ -z "$pkg" ]; then
         log.error "$(apm_t "无法读取包名: $deb" "Cannot read package name: $deb")"
@@ -133,7 +134,10 @@ _apm_ss_install_local_deb() { # deb [force_outside]
         return 1
     fi
     # 依赖允许从仓库补齐；这是本地安装与普通 install 的唯一共同点
-    apm_install_dep_string "$deps" 1 || rc=$?
+    apm_install_dep_string "$predeps" 1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        apm_install_dep_string "$deps" 1 || rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
         mode="install"
         apm_db_installed "$pkg" && mode="upgrade"

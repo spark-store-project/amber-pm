@@ -167,6 +167,13 @@ APM_LOCK_TIMEOUT=0
   reclaims manually installed (Auto=0) bases that no installed package
   references (checks Depends, app `info`, addon registrations and running
   overlays).
+- Relationship metadata supports `Provides` virtual packages,
+  `Conflicts`/`Breaks` checks and `Pre-Depends`; `Recommends` are installed by
+  default (`--no-install-recommends` disables them). `apm check` verifies
+  installed dependencies/conflicts and reports missing recommends.
+- Install/upgrade runs as a batch transaction: if any package in the batch fails,
+  every package installed/upgraded in that batch is rolled back. `apm log` shows
+  persistent install/upgrade/remove history (`apm-conf/history.log`).
 - `apm ssinstall`/`apm ssaudit` copy the deb into `/var/lib/apm/.ssinstall.*`
   (root-only 0700/0600, on disk rather than tmpfs) and verify/install only that
   copy, so replacing the original after verification cannot change what gets

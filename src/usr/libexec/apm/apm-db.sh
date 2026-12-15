@@ -27,6 +27,13 @@ apm_db_field() { # 包名 字段
 apm_db_version() { apm_db_field "$1" Version; }
 apm_db_arch() { apm_db_field "$1" Architecture; }
 apm_db_depends() { apm_db_field "$1" Depends; }
+apm_db_pre_depends() { apm_db_field "$1" Pre-Depends; }
+apm_db_provides() { apm_db_field "$1" Provides; }
+apm_db_conflicts() { apm_db_field "$1" Conflicts; }
+apm_db_breaks() { apm_db_field "$1" Breaks; }
+apm_db_replaces() { apm_db_field "$1" Replaces; }
+apm_db_recommends() { apm_db_field "$1" Recommends; }
+apm_db_suggests() { apm_db_field "$1" Suggests; }
 apm_db_auto() { apm_db_field "$1" Auto; }
 apm_db_held() { apm_db_field "$1" Held; }
 apm_db_source() { apm_db_field "$1" Source; }
@@ -48,10 +55,13 @@ apm_db_count() {
 }
 
 # 写入状态：参数依次为 包名 版本 架构 依赖 安装大小KB 来源 SHA256 Auto Held
+# 以及可选的关系字段 Pre-Depends Provides Conflicts Breaks Replaces Recommends Suggests。
 # 先写临时文件再改名：安装途中被打断时，status 要么是旧的、要么是完整的新的，
 # 不会出现只有一半内容（或空文件）的“已安装”记录。
 apm_db_write_status() {
     local pkg="$1" version="$2" arch="$3" depends="$4" size="$5" source="$6" sha="$7" auto="$8" held="$9"
+    local pre="${10:-}" provides="${11:-}" conflicts="${12:-}" breaks="${13:-}"
+    local replaces="${14:-}" recommends="${15:-}" suggests="${16:-}"
     local dir tmp
     dir="$(apm_db_pkg_dir "$pkg")"
     mkdir -p "$dir" || return 1
@@ -62,6 +72,13 @@ apm_db_write_status() {
         printf 'Version: %s\n' "$version"
         printf 'Architecture: %s\n' "$arch"
         [ -n "$depends" ] && printf 'Depends: %s\n' "$depends"
+        [ -n "$pre" ] && printf 'Pre-Depends: %s\n' "$pre"
+        [ -n "$provides" ] && printf 'Provides: %s\n' "$provides"
+        [ -n "$conflicts" ] && printf 'Conflicts: %s\n' "$conflicts"
+        [ -n "$breaks" ] && printf 'Breaks: %s\n' "$breaks"
+        [ -n "$replaces" ] && printf 'Replaces: %s\n' "$replaces"
+        [ -n "$recommends" ] && printf 'Recommends: %s\n' "$recommends"
+        [ -n "$suggests" ] && printf 'Suggests: %s\n' "$suggests"
         [ -n "$size" ] && printf 'Installed-Size: %s\n' "$size"
         [ -n "$source" ] && printf 'Source: %s\n' "$source"
         [ -n "$sha" ] && printf 'Source-SHA256: %s\n' "$sha"
@@ -120,6 +137,23 @@ apm_db_remove() { # 包名
     dir="$(apm_db_pkg_dir "$1")"
     [ -d "$dir" ] || return 0
     rm -rf -- "$dir"
+}
+
+apm_history_file() {
+    printf '%s/history.log\n' "${APM_CONF_DIR:-$APM_STATE_DIR/apm-conf}"
+}
+
+apm_history_append() { # 已格式化的单行记录
+    local f
+    f="$(apm_history_file)"
+    mkdir -p "${APM_CONF_DIR:-$APM_STATE_DIR/apm-conf}" 2>/dev/null || return 1
+    printf '%s\n' "$1" >> "$f" 2>/dev/null
+}
+
+# 记录一条包操作历史：时间、动作、包名、旧版本、新版本
+apm_history_add() { # 动作 包名 旧版本 新版本
+    apm_history_append "$(printf '%s\t%s\t%s\t%s\t%s' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$2" "${3:--}" "${4:--}")"
 }
 
 apm_db_set_flag() { # 包名 字段 值
