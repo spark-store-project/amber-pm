@@ -49,7 +49,7 @@ EOF
 #echo "$JSON_DATA" | jq .
 
 # 目标 URL
-URL="https://status.deepinos.org.cn/upload"
+URL="https://status.spark-app.store/upload"
 
 # 使用 curl 发送 POST 请求
 RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d "$JSON_DATA" "$URL")
