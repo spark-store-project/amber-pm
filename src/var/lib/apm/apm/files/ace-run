@@ -3,7 +3,8 @@
 # ace-run —— `apm run` 进入应用容器的入口。
 #
 # 由 /usr/libexec/apm/apm-main 以 chrootEnvPath=<overlay 挂载点> 调用，
-# 也可以直接执行（此时 chrootEnvPath 默认为脚本旁边的 ace-env）。
+# 也可以直接执行（此时 chrootEnvPath 默认为脚本旁边的 ace-env，默认 env/挂载
+# 由 apm-runtime.sh 生成 plan，ace-run 本身不再维护默认列表）。
 #
 # 可覆盖的环境变量：
 #   chrootEnvPath    容器根目录（overlay 挂载点或 ace-env 目录）
@@ -37,9 +38,6 @@ if [ ! -d "$chrootEnvPath" ]; then
     exit 1
 fi
 
-uid="$(ace_runtime_uid)"
-container_path="$(ace_container_path)"
-
 # --- 家目录下应用可写的目录 --------------------------------------------------
 ace_ensure_dir "$HOME/.apm/${APM_PKG_NAME}" || true
 
@@ -55,96 +53,47 @@ if [ "${APM_USE_SANDBOX:-0}" = "1" ]; then
     done
 fi
 
-# --- 环境变量 ----------------------------------------------------------------
-ACE_BWRAP_SETENV=(
-    --setenv FAKEROOTDONTTRYCHOWN 1
-    --setenv PULSE_SERVER "/run/user/${uid}/pulse/native"
-    --setenv PATH "$container_path"
-    --setenv IS_ACE_ENV 1
-    --setenv GTK_USE_PORTAL 1
-    --setenv XDG_DATA_DIRS "/amber-ce-tools/additional-data-dir-in-container:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    --setenv XCURSOR_PATH "/host/usr/share/icons:/host/usr/share/cursors:/usr/share/icons:/usr/share/cursors:${XCURSOR_PATH:-}"
-)
-
-# --- 主机 PipeWire 客户端运行文件（Wayland 屏幕共享需要） ---------------------
-# APM 的基础环境里通常只有 libpipewire 运行库（由 ffmpeg 等依赖带入），
-# 但 Debian 系发行版把客户端配置 client.conf 放在 pipewire-bin 包里，
-# 把 protocol-native 等客户端模块放在 libpipewire-0.3-modules 包里。
-# 两者缺失时 pw_context_new() 会直接失败（报 can't load config client.conf），
-# 依赖 PipeWire 的应用（Wayland 下的屏幕共享/录屏，如腾讯会议）就会在请求
-# xdg-desktop-portal 之前中断，表现为“点共享屏幕没反应 / Portal 授权对话框不弹出”。
-# 主机 PipeWire 的 socket 已经通过 --dev-bind /run 暴露进来，
-# 这里在容器缺少客户端运行文件时借用主机的（/host 为宿主机根目录）。
-_ace_needs_host_pipewire() {
-    local d
-    # 容器内没有 PipeWire 的配置/模块时不需要借用主机文件
-    [ -d "${chrootEnvPath}/usr/share/pipewire" ] || return 1
-    # 容器已有自己的客户端模块时保持原样
-    for d in "${chrootEnvPath}"/usr/lib/*-linux-gnu/pipewire-0.3 \
-             "${chrootEnvPath}"/usr/lib64/pipewire-0.3 \
-             "${chrootEnvPath}"/usr/lib/pipewire-0.3; do
-        [ -d "$d" ] && return 1
-    done
-    return 0
-}
-
-if _ace_needs_host_pipewire; then
-    if [ -f /usr/share/pipewire/client.conf ]; then
-        ACE_BWRAP_SETENV+=(--setenv PIPEWIRE_CONFIG_DIR /host/usr/share/pipewire)
+_ace_plan_tmp=""
+if [ -z "${APM_RUNTIME_PLAN_FILE:-}" ]; then
+    # 直接执行 ace-run 时也由 apm-runtime.sh 生成 plan，ace-run 不再维护
+    # 第二套默认 env/挂载表。apm run 会传入已经包含用户配置的 plan。
+    _ace_runtime_lib="$_ace_dir/../../../../../usr/libexec/apm/apm-runtime.sh"
+    if [ ! -r "$_ace_runtime_lib" ]; then
+        _ace_runtime_lib="/usr/libexec/apm/apm-runtime.sh"
     fi
-    for d in /usr/lib/*-linux-gnu/pipewire-0.3 /usr/lib64/pipewire-0.3 /usr/lib/pipewire-0.3; do
-        if [ -d "$d" ]; then
-            ACE_BWRAP_SETENV+=(--setenv PIPEWIRE_MODULE_DIR "/host$d")
-            break
-        fi
-    done
-    for d in /usr/lib/*-linux-gnu/spa-0.2 /usr/lib64/spa-0.2 /usr/lib/spa-0.2; do
-        if [ -d "$d" ]; then
-            ACE_BWRAP_SETENV+=(--setenv SPA_PLUGIN_DIR "/host$d")
-            break
-        fi
-    done
+    if [ ! -r "$_ace_runtime_lib" ]; then
+        ace_warn "找不到 apm-runtime.sh，APM 安装可能不完整"
+        exit 1
+    fi
+    # shellcheck source=apm-runtime.sh
+    . "$_ace_runtime_lib"
+    apm_runtime_reset
+    _APM_RT_PKG="$APM_PKG_NAME"
+    _APM_RT_CONFIG_FILE=""
+    _APM_RT_APP_ENV=""
+    _APM_RT_UPPER=""
+    apm_runtime_build_env "$chrootEnvPath" || exit 1
+    apm_runtime_build_mounts "$chrootEnvPath" || exit 1
+    _ace_plan_tmp="$(mktemp "${TMPDIR:-/tmp}/ace-run-plan.XXXXXX")" || {
+        ace_warn "无法创建临时 runtime plan"
+        exit 1
+    }
+    if ! apm_runtime_write_exec_plan "$_ace_plan_tmp"; then
+        rm -f -- "$_ace_plan_tmp"
+        ace_warn "无法生成 runtime plan"
+        exit 1
+    fi
+    APM_RUNTIME_PLAN_FILE="$_ace_plan_tmp"
 fi
 
-# --- 目录绑定 ----------------------------------------------------------------
-# 主机图标/字体/主题是可选集成，只有目标目录已经存在于容器根文件系统时才绑定。
-# --dev-bind-try 只容忍“源”不存在：目标缺失时 bwrap 会尝试在容器里创建它，而
-# /usr/local/share、/usr/share 属于 root，普通用户无法写入，bwrap 会以
-# "Can't mkdir parents" 直接失败退出，整个应用都打不开（base 升级后空目录被
-# 清理、或旧包把 /usr/local/share 打成 0700 时都会触发）。
-_ace_bind_host_resource() { # 主机源 容器目标
-    [ -e "${chrootEnvPath%/}$2" ] || return 0
-    ACE_BWRAP_BINDS+=(--dev-bind-try "$1" "$2")
-}
-
-ACE_BWRAP_BINDS=(
-    --dev-bind "${chrootEnvPath%/}/" /
-    --dev-bind-try /media /media
-    --dev-bind-try /mnt /mnt
-    --dev-bind-try /tmp /tmp
-    --dev-bind-try /data /data
-    --dev-bind-try /dev /dev
-    --proc /proc
-    --dev-bind /sys /sys
-    --dev-bind /run /run
-    --dev-bind-try "/run/user/${uid}/pulse" "/run/user/${uid}/pulse"
-    --dev-bind / /host
-    --dev-bind-try /etc/resolv.conf /etc/resolv.conf
-    --dev-bind-try /home /home
-    --dev-bind-try "$HOME/.apm/${APM_PKG_NAME}/.deepinwine" "$HOME/.deepinwine"
-)
-
-_ace_bind_host_resource /usr/share/icons /usr/local/share/icons
-_ace_bind_host_resource /usr/share/fonts /usr/local/share/fonts
-_ace_bind_host_resource /usr/share/themes /usr/share/themes
-
-if [ "${APM_USE_SANDBOX:-0}" = "1" ]; then
-    ACE_BWRAP_BINDS+=(--dev-bind-try "$HOME/.apm/${APM_PKG_NAME}/" "$HOME/")
-    for _xdg_path in "${sandbox_xdg_dirs[@]}"; do
-        ACE_BWRAP_BINDS+=(--dev-bind-try "$_xdg_path" "$_xdg_path")
-    done
-else
-    ACE_BWRAP_BINDS+=(--dev-bind-try "$HOME/.deepinwine" "$HOME/.deepinwine")
+if ! mapfile -d '' -t _ace_plan_args < "$APM_RUNTIME_PLAN_FILE"; then
+    ace_warn "无法读取运行时 plan：$APM_RUNTIME_PLAN_FILE"
+    [ -n "$_ace_plan_tmp" ] && rm -f -- "$_ace_plan_tmp"
+    exit 1
 fi
+unset APM_RUNTIME_PLAN_FILE
+[ -n "$_ace_plan_tmp" ] && rm -f -- "$_ace_plan_tmp"
+ACE_BWRAP_SETENV=()
+ACE_BWRAP_BINDS=("${_ace_plan_args[@]}")
 
 ace_run_container "$@"

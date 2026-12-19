@@ -11,7 +11,7 @@ APM_RUN_EXEC="${APM_RUN_EXEC:-/var/lib/apm/apm/files/ace-run}"
 # ---------------------------------------------------------------------------
 _apm_self="$(readlink -f -- "${BASH_SOURCE[0]}")"
 _apm_lib_dir="$(dirname -- "$_apm_self")"
-for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-install.sh apm-ss.sh apm-migrate.sh; do
+for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-runtime.sh apm-cli.sh apm-install.sh apm-ss.sh apm-migrate.sh; do
     if [ ! -r "$_apm_lib_dir/$_apm_lib" ]; then
         echo "apm: 缺少 $_apm_lib（APM 安装可能不完整）" >&2
         exit 1
@@ -19,6 +19,16 @@ for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-install.sh apm-s
     # shellcheck disable=SC1090
     . "$_apm_lib_dir/$_apm_lib"
 done
+
+# ace-run-lib 提供 host 侧运行环境计算（PATH、uid、HOME 等）；只 source 不执行。
+_apm_runtime_lib="$(dirname -- "$APM_RUN_EXEC")/ace-run-lib.sh"
+if [ ! -r "$_apm_runtime_lib" ]; then
+    _apm_runtime_lib="$_apm_lib_dir/../../../var/lib/apm/apm/files/ace-run-lib.sh"
+fi
+if [ -r "$_apm_runtime_lib" ]; then
+    # shellcheck disable=SC1090
+    . "$_apm_runtime_lib"
+fi
 
 # 帮助信息函数
 # 直接运行 apm / apm -h 只列常用命令（增删改查 + 运行）；高级命令、
@@ -44,6 +54,7 @@ Usage:
 
   -h, --help        显示此帮助
   --help-all        显示完整帮助（含更多高级命令）
+  --help-cli        显示 CLI/GUI 接口帮助（隐藏子命令）
   -v, --version     展示APM版本号
 EOF
 )"
@@ -68,6 +79,7 @@ Commands:
 
   -h, --help        Show this help
   --help-all        Show full help (all other commands)
+  --help-cli        Show CLI/GUI interface help (hidden subcommands)
   -v, --version     Show APM version
 EOF
     fi
@@ -118,6 +130,7 @@ Usage:
 
   -h, --help        显示此帮助
   --help-all        显示完整帮助
+  --help-cli        显示 CLI/GUI 接口帮助（隐藏子命令）
   -v, --version     展示APM版本号
 
 说明:
@@ -185,6 +198,7 @@ Advanced commands:
 
   -h, --help        Show this help
   --help-all        Show full help
+  --help-cli        Show CLI/GUI interface help (hidden subcommands)
   -v, --version     Show APM version
 
 Notes:
@@ -466,10 +480,6 @@ apm_exec(){
     shift
 
     local lowerdirs=()
-    local env_layers=()
-    local addon_envs=()
-    local processed_addon_pkgs=()
-    local current_dir="${APM_STATE_DIR}/${coredir}"
 
     _APM_OVERLAY_MOUNT_DIR=""
     _APM_OVERLAY_TEMP_DIR=""
@@ -483,163 +493,8 @@ apm_exec(){
     trap '_apm_overlay_cleanup; exit 130' INT
     trap '_apm_overlay_cleanup; exit 143' TERM HUP
 
-    # ---------------------------------------------------------------------
-    # 辅助函数：把某个包的层目录加入 lowerdir（自动去重）
-    # 返回 1 表示该包没有可用的层目录
-    # ---------------------------------------------------------------------
-    _apm_add_layer() {
-        local pkgname="$1"
-        local layer_dir
-        local existing
-
-        if [ -d "${APM_STATE_DIR}/${pkgname}/files/ace-env" ]; then
-            layer_dir="${APM_STATE_DIR}/${pkgname}/files/ace-env"
-        elif [ -d "${APM_STATE_DIR}/${pkgname}/files/core" ]; then
-            layer_dir="${APM_STATE_DIR}/${pkgname}/files/core"
-        else
-            return 1
-        fi
-
-        for existing in "${lowerdirs[@]}"; do
-            [ "$existing" = "$layer_dir" ] && return 0
-        done
-        lowerdirs+=("$layer_dir")
-        return 0
-    }
-
-    # ---------------------------------------------------------------------
-    # 辅助函数：解析并添加某个包的 addons 层
-    # ---------------------------------------------------------------------
-    _apm_resolve_addons() {
-        local pkgname="$1"
-        local pkg_dir="${APM_STATE_DIR}/${pkgname}"
-        local addon_file
-        local addon_name
-        local addon
-        local -a addons=()
-
-        # 每个包的 addons 只处理一次
-        for addon in "${processed_addon_pkgs[@]}"; do
-            [ "$addon" = "$pkgname" ] && return 0
-        done
-        processed_addon_pkgs+=("$pkgname")
-
-        # 先读 info_layer_addons.d（优先级更高），文件名形如 10-xxx-addons
-        if [ -d "${pkg_dir}/info_layer_addons.d" ]; then
-            for addon_file in "${pkg_dir}/info_layer_addons.d"/*; do
-                [ -e "$addon_file" ] || continue
-                addon_name="${addon_file##*/}"
-                addon_name="${addon_name#*-}"
-                [ -n "$addon_name" ] && addons+=("$addon_name")
-            done
-        fi
-
-        # 再读 info_layer_addons 主文件
-        if [ -f "${pkg_dir}/info_layer_addons" ]; then
-            while IFS= read -r addon_name; do
-                [ -n "$addon_name" ] && addons+=("$addon_name")
-            done < "${pkg_dir}/info_layer_addons"
-        fi
-
-        for addon in "${addons[@]}"; do
-            # addons 叠加在 base 之上
-            if ! _apm_add_layer "$addon"; then
-                log.warn "Addon layer not found: $addon"
-                continue
-            fi
-            if [ -f "${APM_STATE_DIR}/${addon}/info_env" ]; then
-                addon_envs+=("${APM_STATE_DIR}/${addon}/info_env")
-            fi
-        done
-    }
-
-    # ---------------------------------------------------------------------
-    # 递归读取 info / info_env / addons
-    # ---------------------------------------------------------------------
-    while : ; do
-        local info_file="${current_dir}/info"
-        local pkgname
-        pkgname="$(basename -- "$current_dir")"
-
-        # 记录 info_env（底层先记录，后面按顺序应用）
-        if [ -f "${current_dir}/info_env" ]; then
-            env_layers+=("${current_dir}/info_env")
-        fi
-
-        if [ ! -f "$info_file" ]; then
-            # 没有 info：当前包自己就是 base 层。先叠 addons，再把自己作为最底层。
-            # （旧版本在这里直接跳出，导致 `apm run <base 包> <命令>` 报
-            #   "No valid lower directories found"，纯 base 环境无法直接运行。）
-            _apm_resolve_addons "$pkgname"
-            if ! _apm_add_layer "$pkgname"; then
-                log.warn "Neither ace-env nor core directory found for base: $pkgname"
-            fi
-            break
-        fi
-
-        # info 中列出的每一行都是一个依赖层
-        local basedir
-        while IFS= read -r basedir; do
-            [ -n "$basedir" ] || continue
-            _apm_resolve_addons "$basedir"
-            if ! _apm_add_layer "$basedir"; then
-                log.warn "Neither ace-env nor core directory found for base: $basedir"
-            fi
-        done < "$info_file"
-
-        # 继续沿最后一层往上递归
-        local next_basedir
-        next_basedir="$(tail -n 1 "$info_file")"
-        if [ -z "$next_basedir" ] || [ ! -d "${APM_STATE_DIR}/${next_basedir}" ]; then
-            break
-        fi
-        current_dir="${APM_STATE_DIR}/${next_basedir}"
-    done
-
-    # ---------------------------------------------------------------------
-    # info_layer_override（最高优先级）
-    # ---------------------------------------------------------------------
-    local override_file="${APM_STATE_DIR}/${coredir}/info_layer_override"
-    if [ -f "$override_file" ]; then
-        log.debug "Found info_layer_override: $override_file"
-
-        local override_dir
-        local override_base
-        local -a override_dirs=()
-        local -a override_envs=()
-
-        while IFS= read -r override_dir; do
-            [ -n "$override_dir" ] || continue
-            override_base="${APM_STATE_DIR}/${override_dir}"
-            if [ -d "${override_base}/files/ace-env" ]; then
-                override_dirs+=("${override_base}/files/ace-env")
-            elif [ -d "${override_base}/files/core" ]; then
-                override_dirs+=("${override_base}/files/core")
-            else
-                log.warn "Override layer not found: $override_dir"
-            fi
-            if [ -f "${override_base}/info_env" ]; then
-                override_envs+=("${override_base}/info_env")
-            fi
-        done < "$override_file"
-
-        # override 层放最前（最高优先级）
-        if [ ${#override_dirs[@]} -gt 0 ]; then
-            lowerdirs=("${override_dirs[@]}" "${lowerdirs[@]}")
-        fi
-        # override env 最后应用（最高优先级）
-        if [ ${#override_envs[@]} -gt 0 ]; then
-            env_layers+=("${override_envs[@]}")
-        fi
-    fi
-
-    # addons 的环境变量在 base 之后加载（优先级更高），因此倒序追加
-    if [ ${#addon_envs[@]} -gt 0 ]; then
-        local i
-        for ((i=${#addon_envs[@]}-1; i>=0; i--)); do
-            env_layers+=("${addon_envs[i]}")
-        done
-    fi
+    apm_runtime_build_layers "$coredir" || return 1
+    lowerdirs=("${_APM_RT_LAYER_PATH[@]}")
 
     # ---------------------------------------------------------------------
     # overlay 的可写层与工作目录
@@ -690,35 +545,6 @@ apm_exec(){
     lowerdir=$(IFS=:; printf '%s' "${lowerdirs[*]}")
 
     # ---------------------------------------------------------------------
-    # 应用 info_env（从下到上）
-    # ---------------------------------------------------------------------
-    local env_file
-    for env_file in "${env_layers[@]}"; do
-        log.debug "Applying env: $env_file"
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-            if [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
-                local key="${line%%=*}"
-                local val="${line#*=}"
-
-                # 去首尾空白
-                val="${val#"${val%%[![:space:]]*}"}"
-                val="${val%"${val##*[![:space:]]}"}"
-
-                # 去外层引号
-                if [[ "$val" =~ ^\".*\"$ || "$val" =~ ^\'.*\'$ ]]; then
-                    val="${val:1:-1}"
-                fi
-
-                export "$key=$val"
-            else
-                log.warn "Invalid env line ignored: $line"
-            fi
-        done < "$env_file"
-    done
-
-    # ---------------------------------------------------------------------
     # 挂载 overlay
     # ---------------------------------------------------------------------
     log.debug "Mounting overlayfs"
@@ -758,9 +584,25 @@ apm_exec(){
     # ---------------------------------------------------------------------
     # 执行（参数原样传递，退出码原样返回）
     # ---------------------------------------------------------------------
-    chrootEnvPath="$_APM_OVERLAY_MOUNT_DIR" APM_PKG_NAME="$coredir" "$APM_RUN_EXEC" "$@"
+    local planfile
+    planfile="$(mktemp "${TMPDIR:-/tmp}/apm-plan-${coredir}.XXXXXX")" || {
+        log.error "Failed to create runtime plan file"
+        _apm_overlay_cleanup
+        return 1
+    }
+    if ! apm_runtime_build_env "$_APM_OVERLAY_MOUNT_DIR" ||
+       ! apm_runtime_build_mounts "$_APM_OVERLAY_MOUNT_DIR" ||
+       ! apm_runtime_write_exec_plan "$planfile"; then
+        rm -f -- "$planfile"
+        _apm_overlay_cleanup
+        return 1
+    fi
+    apm_runtime_log_warnings
+    chrootEnvPath="$_APM_OVERLAY_MOUNT_DIR" APM_PKG_NAME="$coredir" \
+        APM_RUNTIME_PLAN_FILE="$planfile" "$APM_RUN_EXEC" "$@"
     local rc=$?
 
+    rm -f -- "$planfile" 2>/dev/null || true
     _apm_overlay_cleanup
     trap - EXIT INT TERM HUP
     return "$rc"
@@ -1081,6 +923,11 @@ case "$1" in
         apm_cmd_migrate "$@"
         exit $?
         ;;
+    cli)
+        shift
+        apm_cli "$@"
+        exit $?
+        ;;
     debug)
         apm_debug_info
         ;;
@@ -1100,6 +947,10 @@ MOO
         ;;
     --help-all)
         show_help_all
+        ;;
+    --help-cli)
+        apm_cli_help
+        exit 0
         ;;
     -v | --version)
         echo "$VERSION"

@@ -150,6 +150,9 @@ APM_HISTORY_MAX_LINES=10000
   `apm log` 可查看持久化的安装/升级/卸载历史（`apm-conf/history.log`）。
 - provider 解析失败会回退到下一个可满足的 `Provides` 提供者；仓库 Provides
   使用懒加载反向索引，避免每个虚拟依赖都扫描整个 Packages 索引。
+- 支持用户级运行时配置：`~/.config/apm/packages/<包名>/config.json` 可覆盖
+  启动环境变量、挂载、base/addons/额外层；`apm cli config show` 输出供 GUI 使用的
+  层级/挂载全景 JSON。隐藏接口见 `apm --help-cli` 和 `docs/apm-cli-api.md`。
 - `apm ssinstall`/`apm ssaudit` 会先把 deb 复制到 `/var/lib/apm/.ssinstall.*`
   （root 0700/0600，磁盘而不是 tmpfs），校验和安装都只使用副本，避免校验后原文件
   被替换；副本结束即删，强杀残留由下次写操作清理。
@@ -307,6 +310,9 @@ bash tests/run-quoting-test.sh
 
 # 原生包管理（本地假仓库：安装/升级/卸载/addons/路径安全/迁移/ssinstall 等）
 bash tests/native-pkg-test.sh
+
+# 隐藏的 `apm cli config` 用户运行时接口
+bash tests/cli-config-test.sh
 
 # shell 补全（需要 bash-completion；没有则自动跳过）
 bash tests/completion-test.sh

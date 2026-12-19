@@ -132,6 +132,13 @@ apm clean
   都会回滚本批已经完成的安装/升级/卸载；`apm log` 查看持久化历史。
 - provider 解析失败会回退到下一个可满足的 `Provides` 提供者；仓库 Provides 使用
   懒加载反向索引，避免每个虚拟依赖都扫描整个 Packages 文件。
+- 用户运行时配置位于 `${XDG_CONFIG_HOME:-$HOME/.config}/apm/packages/<包名>/config.json`，
+  只覆盖运行时 env/挂载/base/addons/extra 层，不改写 `/var/lib/apm` 包元数据；
+  `apm cli config show|validate|apply|reset|path` 是隐藏的 GUI/脚本接口，
+  `apm --help-cli` 查看入口，完整 schema 与字段约定见 `docs/apm-cli-api.md`。
+  缺失的 base/addon/层会在启动时 warning 并跳过；`apm run` 使用 APM 生成的
+  runtime plan，`ace-run` 读取 plan；直接执行 `ace-run` 也通过 runtime 库生成
+  默认 plan，不再在 `ace-run` 内维护默认 env/挂载列表。
 
 ### 2.3 仓库与 aptss 兼容
 
@@ -267,8 +274,9 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
    下载 deb 并校验 SHA256，解包到 staging 做路径白名单检查，然后在安装事务里写入
    `/var/lib/apm/<包名>/`、执行 base 包的 `ace-init`、最后写数据库（`status` 是
    “安装完成”的标记）；事务成功才删备份，失败/中断按事务清单回滚。
-2. **运行**：`apm run` 读取包的 `info` 依赖链，用 overlayfs 组合 base 层与应用层，
-   再通过 bwrap 进入环境执行命令。
+2. **运行**：`apm run` 读取包的 `info` 依赖链，合并用户运行时配置并生成 runtime
+   plan；overlayfs 组合 base 层与应用层后，`ace-run` 读取 plan（环境变量、挂载
+   顺序）再通过 bwrap 进入环境执行命令。
 3. **集成**：安装/卸载后执行触发动作（`amber-pm-dstore-patch`、`amber-pm-desktop-fix`、
    NVIDIA 配置、mime 数据库更新），对应旧版 apm 仓库包的 dpkg trigger。
    桌面文件非 Kylin 统一链接到 `/usr/local/share/applications`，Kylin 用
@@ -312,8 +320,10 @@ apm policy <包>                      # 已安装/候选版本
   完整规范见 `docs/entries-bin.md`。
 - 原生包管理实现位于 `src/usr/libexec/apm/`：
   `apm-lib.sh`（基础）、`apm-repo.sh`（仓库/aptss 兼容）、`apm-deb.sh`（deb 解析与
-  路径安全）、`apm-db.sh`（数据库）、`apm-install.sh`（安装/卸载/升级）、
+  路径安全）、`apm-db.sh`（数据库）、`apm-runtime.sh`（用户运行时配置/runtime plan）、
+  `apm-cli.sh`（隐藏的 `apm cli` 接口）、`apm-install.sh`（安装/卸载/升级）、
   `apm-ss.sh`（ssinstall/ssaudit）、`apm-migrate.sh`（旧版迁移）。
 - 回归测试：`tests/run-quoting-test.sh`（运行/参数/overlay）、
-  `tests/native-pkg-test.sh`（原生包管理，本地假仓库，无需 root）与
+  `tests/native-pkg-test.sh`（原生包管理，本地假仓库，无需 root）、
+  `tests/cli-config-test.sh`（`apm cli config` 用户配置接口）与
   `tests/completion-test.sh`（bash 补全，需要 bash-completion）。

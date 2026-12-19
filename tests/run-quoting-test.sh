@@ -372,6 +372,41 @@ assert_eq "apm-main 传给容器的 chrootEnvPath 就是挂载点" "RUN_CHROOT=$
 if [ -e "$mount_dir" ]; then fail "挂载点未清理：$mount_dir"; else pass; fi
 assert_eq "最后一个实例退出时卸载一次" "1" "$(umount_calls)"
 
+# --- 3.1.1 用户配置 -> runtime plan -> ace-run ---
+mkdir -p "$WORK/xdg/apm/packages/app"
+cat > "$WORK/xdg/apm/packages/app/config.json" <<'EOF'
+{
+  "schema": 1,
+  "env": {"set": {"USER_PLAN_ENV": "from-user"}},
+  "mounts": {
+    "remove": ["default:media"],
+    "add": [
+      {"id": "user:tmp", "source": "/tmp", "target": "/tmp-user", "mode": "ro"}
+    ],
+    "order": ["default:home", "user:tmp"]
+  }
+}
+EOF
+reset_mount_state
+out="$(
+    env -i \
+        PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        HOME="$WORK/home" TMPDIR="$WORK/tmp" \
+        APM_STATE_DIR="$WORK/state" XDG_RUNTIME_DIR="$OPTS_DIR" \
+        XDG_CONFIG_HOME="$WORK/xdg" APM_LANG=en \
+        APM_RUN_EXEC="$ACE_RUN" APM_DEBUG=1 \
+        BWRAP_ARGV_LOG="$WORK/argv-plan.log" \
+        FUSE_LOG="$WORK/fuse.log" UMOUNT_LOG="$WORK/umount.log" STUB_DIR="$WORK" \
+        "$BASH_BIN" "$APM_MAIN" run app /bin/echo hi </dev/null 2>"$WORK/plan.err"
+)"
+assert_contains "用户配置 env 通过 runtime plan 进入容器" "$out" "hi"
+read_argv "$WORK/argv-plan.log"
+assert_eq "runtime plan 用户 env 生效" "from-user" "$(get_setenv USER_PLAN_ENV)"
+assert_contains "runtime plan 用户挂载生效" \
+    "$(printf '%s\n' "${ARGV[@]}")" "/tmp-user"
+assert_not_contains "runtime plan 默认挂载可被 remove" \
+    "$(printf '%s\n' "${ARGV[@]}")" "/media"
+
 # --- 3.2 退出码必须原样返回（旧实现总是 0） ---
 printf '7\n' > "$WORK/run-exit"
 run_apm run app /bin/true >/dev/null 2>&1

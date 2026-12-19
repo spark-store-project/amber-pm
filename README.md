@@ -188,6 +188,11 @@ APM_HISTORY_MAX_LINES=10000
 - Failed provider resolution falls back to the next satisfying `Provides`
   provider; repository Provides use a lazy reverse index instead of scanning
   the whole Packages file for every virtual dependency.
+- User-level runtime configuration is available at
+  `~/.config/apm/packages/<pkg>/config.json` for environment variables, mounts
+  and base/addon/extra layers. `apm cli config show` returns a layer/mount
+  panorama JSON for GUI managers; see `apm --help-cli` and
+  `docs/apm-cli-api.md` for the hidden CLI interface.
 - `apm ssinstall`/`apm ssaudit` copy the deb into `/var/lib/apm/.ssinstall.*`
   (root-only 0700/0600, on disk rather than tmpfs) and verify/install only that
   copy, so replacing the original after verification cannot change what gets
@@ -385,6 +390,9 @@ bash tests/run-quoting-test.sh
 # Native package management (local fake repo: install/upgrade/remove/addons/
 # path safety/migration/ssinstall, etc.)
 bash tests/native-pkg-test.sh
+
+# Hidden `apm cli config` user-runtime API
+bash tests/cli-config-test.sh
 
 # Shell completion (requires bash-completion; skipped if unavailable)
 bash tests/completion-test.sh
