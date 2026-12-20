@@ -67,6 +67,8 @@ apm clean
 ```text
 /var/lib/apm/<包名>/                    软件包本体（files/core、entries、info 等）
 /var/lib/apm/<包名>/entries/bin/<命令>   主机命令；安装后链接到 /usr/local/bin
+/var/lib/apm/<包名>/entries/templates/   系统模板；安装后复制到 /usr/share/templates
+/var/lib/apm/<包名>/entries/user-templates/  用户模板；安装后复制到各用户 XDG 模板目录
 /var/lib/apm/apm-conf/db/<包名>/status  安装状态（版本/依赖/Auto/Held/来源/SHA256）
 /var/lib/apm/apm-conf/db/<包名>/files.list 安装的文件清单（绝对路径，一行一个）
 /var/lib/apm/apm-conf/lists/            仓库索引、aptss 服务配置缓存
@@ -320,6 +322,11 @@ apm policy <包>                      # 已安装/候选版本
   自动模式默认从主 desktop 的 `Exec=` 推断（basename 必须等于包名）；包名与命令
   不同（如 `wps-office` → `wps`）时用 `--host-bin <命令名>`，`--no-host-bin` 关闭。
   完整规范见 `docs/entries-bin.md`。
+- 模板：包内放 `entries/templates/`（系统模板，复制到 `/usr/share/templates`）和
+  `entries/user-templates/`（复制到各用户的 XDG 模板目录及 `/etc/skel`）；不要用
+  `postinst` 往用户模板目录写文件。转换原 DEB 的 `/usr/share/templates` 会自动
+  进入 `entries/templates`，其他路径的用户模板用 `--user-templates <路径>` 声明。
+  完整规范见 `docs/entries-templates.md`。
 - 原生包管理实现位于 `src/usr/libexec/apm/`：
   `apm-lib.sh`（基础）、`apm-repo.sh`（仓库/aptss 兼容）、`apm-deb.sh`（deb 解析与
   路径安全）、`apm-db.sh`（数据库）、`apm-runtime.sh`（用户运行时配置/runtime plan）、

@@ -38,7 +38,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.1.0~rc10
+APM - Amber Package Manager 2.1.0~rc11
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -269,6 +269,21 @@ APM 安装/升级后会把 `/usr/local/bin/steam` 链接到这个文件；包本
 自动转换默认会读取主 desktop 的 `Exec=`：包名与可执行文件 basename 相同
 （如包 `steam`、命令 `steam`）时自动生成；`wps`/`qq` 这类包名与命令名不一致的
 情况，用 `--host-bin wps` / `--host-bin qq` 明确指定。`--no-host-bin` 可完全关闭。
+
+### 模板 `entries/templates` 与 `entries/user-templates`
+
+不要在 `postinst` 里往用户模板目录写文件，而是在包内声明：
+
+```text
+var/lib/apm/<包名>/entries/templates/       # 复制到 /usr/share/templates
+var/lib/apm/<包名>/entries/user-templates/  # 复制到每个用户的 XDG 模板目录
+```
+
+APM 会以普通文件复制（文件管理器会忽略符号链接模板），并用
+`/var/lib/apm/apm-conf/templates/<包名>.list` 记录，升级/卸载时清理。转换器可用
+`--user-templates <deb 内路径>` 从非 `/usr/share` 路径补充用户模板（例如 WPS 的
+`/opt/kingsoft/wps-office/templates`）。完整规范见
+[docs/entries-templates.md](docs/entries-templates.md)。
 
 ## APM Addons 包创建工具
 

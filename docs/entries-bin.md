@@ -1,5 +1,7 @@
 # `entries/bin`：APM 包的主机命令入口
 
+相关文档：[模板集成](entries-templates.md)（`entries/templates`、`entries/user-templates`）。
+
 ## 目的
 
 APM 应用默认只在自己的容器里运行。有些应用还需要在主机上提供一个命令

@@ -51,7 +51,7 @@ and openKylin.
 ## Usage
 
 ```text
-APM - Amber Package Manager 2.1.0~rc10
+APM - Amber Package Manager 2.1.0~rc11
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
@@ -343,6 +343,23 @@ Automatic conversion infers the command from the main desktop's `Exec=` when the
 executable basename equals the package name (for example package `steam`, command
 `steam`). For packages such as `wps-office` (command `wps`) or `linuxqq` (command
 `qq`), pass `--host-bin wps` / `--host-bin qq`. `--no-host-bin` disables inference.
+
+### Templates: `entries/templates` and `entries/user-templates`
+
+Do not write user template directories from `postinst`. Declare templates in the
+package instead:
+
+```text
+var/lib/apm/<package>/entries/templates/       # copied to /usr/share/templates
+var/lib/apm/<package>/entries/user-templates/  # copied to each user's XDG templates dir
+```
+
+APM copies these as regular files (file managers ignore symlinked templates),
+tracks them in `/var/lib/apm/apm-conf/templates/<package>.list`, and removes them
+on upgrade/uninstall. Converter option `--user-templates <deb-path>` can populate
+`entries/user-templates` from a non-`/usr/share` path (for example WPS's
+`/opt/kingsoft/wps-office/templates`). See
+[docs/entries-templates.md](docs/entries-templates.md) for details.
 
 ## APM addons maker
 

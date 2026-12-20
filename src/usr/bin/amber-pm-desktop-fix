@@ -23,6 +23,10 @@ else
     ICON_TARGET_DIR="${ICON_TARGET_DIR:-/usr/local/share/icons}"
 fi
 HOST_BIN_DIR="${HOST_BIN_DIR:-/usr/local/bin}"
+APM_CONF_DIR="${APM_CONF_DIR:-$APM_STATE_DIR/apm-conf}"
+TEMPLATE_TARGET_DIR="${TEMPLATE_TARGET_DIR:-/usr/share/templates}"
+SKEL_DIR="${SKEL_DIR:-/etc/skel}"
+APM_TEMPLATE_MANIFEST_DIR="$APM_CONF_DIR/templates"
 
 ensure_dir() {
     local dir="$1"
@@ -251,6 +255,180 @@ _repair_icon_paths() {
     return 0
 }
 
+_apm_home_dirs() {
+    if [ -n "${APM_HOME_DIRS:-}" ]; then
+        printf '%s\n' "$APM_HOME_DIRS"
+        return 0
+    fi
+    [ -d /root ] && printf '%s\n' /root
+    local h
+    for h in /home/*; do
+        [ -d "$h" ] && printf '%s\n' "$h"
+    done
+    return 0
+}
+
+_apm_default_templates_name() {
+    local name
+    name="$(sed -n 's/^TEMPLATES=//p' /etc/xdg/user-dirs.defaults 2>/dev/null | head -n 1)"
+    [ -n "$name" ] || name=Templates
+    printf '%s\n' "$name"
+}
+
+_apm_user_templates_dir() { # home
+    local home="$1" dir="" name
+    if command -v xdg-user-dir >/dev/null 2>&1; then
+        dir="$(HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+            xdg-user-dir TEMPLATES 2>/dev/null || true)"
+    fi
+    if [ -n "$dir" ] && [ "$dir" != "$home" ] && [ "$dir" != "$home/" ]; then
+        printf '%s\n' "$dir"
+        return 0
+    fi
+    for dir in "$home/模板" "$home/Templates" "$home/.Templates"; do
+        [ -d "$dir" ] && { printf '%s\n' "$dir"; return 0; }
+    done
+    name="$(_apm_default_templates_name)"
+    printf '%s\n' "$home/$name"
+}
+
+_apm_skel_templates_dir() {
+    local name
+    for name in 模板 Templates .Templates; do
+        [ -d "$SKEL_DIR/$name" ] && { printf '%s\n' "$SKEL_DIR/$name"; return 0; }
+    done
+    name="$(_apm_default_templates_name)"
+    printf '%s\n' "$SKEL_DIR/$name"
+}
+
+# 模板文件用普通文件而不是符号链接：GXDE/Deepin 文件管理器扫描模板目录时
+# 使用 QDir::NoSymLinks，符号链接模板不会出现在“新建文档”菜单里。
+_template_dir_ensure() { # dir owner_ref stop_dir
+    local dir="$1" owner_ref="${2:-}" stop_dir="${3:-}" d
+    [ -n "$dir" ] || return 1
+    mkdir -p -- "$dir" 2>/dev/null || return 1
+    if [ -n "$owner_ref" ] && [ -e "$owner_ref" ]; then
+        d="$dir"
+        while [ -n "$d" ] && [ "$d" != "/" ]; do
+            chown --reference="$owner_ref" -- "$d" 2>/dev/null || true
+            [ -n "$stop_dir" ] && [ "$d" = "$stop_dir" ] && break
+            d="$(dirname -- "$d")"
+        done
+    fi
+    return 0
+}
+
+_template_copy_file() { # src dst owner_ref
+    local src="$1" dst="$2" owner_ref="${3:-}" tmp
+    tmp="${dst}.apm-tmp.$$"
+    if ! cp -f -- "$src" "$tmp" 2>/dev/null; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod --reference="$src" "$tmp" 2>/dev/null || true
+    if [ -n "$owner_ref" ] && [ -e "$owner_ref" ]; then
+        chown --reference="$owner_ref" -- "$tmp" 2>/dev/null || true
+    fi
+    if mv -f -- "$tmp" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+}
+
+# 当前包的模板同步状态（Bash 关联数组）
+declare -A _TMPL_OLD_SET=() _TMPL_NEW_SET=()
+_TMPL_NEW_TARGETS=()
+
+_install_template_tree() { # src_dir dst_dir owner_ref
+    local src="$1" dst="$2" owner_ref="${3:-}" f rel target
+    [ -d "$src" ] || return 0
+    while IFS= read -r -d '' f; do
+        rel="${f#"$src"/}"
+        target="$dst/$rel"
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            # 只接管本包清单里记录的普通文件；不覆盖其他包/用户的文件。
+            if [ ! -f "$target" ] || [ -L "$target" ]; then
+                continue
+            fi
+            if [ -z "${_TMPL_OLD_SET[$target]+x}" ]; then
+                continue
+            fi
+        fi
+        _template_dir_ensure "$(dirname -- "$target")" "$owner_ref" "$dst" || continue
+        _template_copy_file "$f" "$target" "$owner_ref" || continue
+        _TMPL_NEW_SET[$target]=1
+        _TMPL_NEW_TARGETS+=("$target")
+    done < <(find "$src" -type f -print0 2>/dev/null | sort -z)
+}
+
+_sync_package_templates() { # pkgdir pkg
+    local pkgdir="$1" pkg="$2"
+    local manifest="$APM_TEMPLATE_MANIFEST_DIR/$pkg.list"
+    local line home userdir skel_dir src
+    _TMPL_OLD_SET=()
+    _TMPL_NEW_SET=()
+    _TMPL_NEW_TARGETS=()
+    if [ -f "$manifest" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && _TMPL_OLD_SET[$line]=1
+        done < "$manifest"
+    fi
+
+    # entries/templates -> 系统级 /usr/share/templates
+    if [ -d "$pkgdir/entries/templates" ]; then
+        _install_template_tree "$pkgdir/entries/templates" "$TEMPLATE_TARGET_DIR" ""
+    fi
+
+    # entries/user-templates -> 每个用户的 XDG 模板目录和 /etc/skel
+    src="$pkgdir/entries/user-templates"
+    if [ -d "$src" ]; then
+        while IFS= read -r home; do
+            [ -n "$home" ] || continue
+            [ -d "$home" ] || continue
+            userdir="$(_apm_user_templates_dir "$home")"
+            [ -n "$userdir" ] || continue
+            _install_template_tree "$src" "$userdir" "$home"
+        done < <(_apm_home_dirs)
+        skel_dir="$(_apm_skel_templates_dir)"
+        [ -n "$skel_dir" ] && _install_template_tree "$src" "$skel_dir" ""
+    fi
+
+    # 清理本包上次声明、现在不再声明的模板文件
+    for line in "${!_TMPL_OLD_SET[@]}"; do
+        [ -n "${_TMPL_NEW_SET[$line]+x}" ] && continue
+        if [ -f "$line" ] && [ ! -L "$line" ]; then
+            rm -f -- "$line" 2>/dev/null || true
+        fi
+    done
+
+    if [ ${#_TMPL_NEW_TARGETS[@]} -gt 0 ]; then
+        ensure_dir "$APM_TEMPLATE_MANIFEST_DIR" || return 0
+        printf '%s\n' "${_TMPL_NEW_TARGETS[@]}" | sort -u > "$manifest.tmp.$$" &&
+            mv -f -- "$manifest.tmp.$$" "$manifest" 2>/dev/null ||
+            rm -f -- "$manifest.tmp.$$" 2>/dev/null || true
+    else
+        rm -f -- "$manifest" 2>/dev/null || true
+    fi
+}
+
+_cleanup_stale_template_manifests() {
+    local manifest pkg line
+    [ -d "$APM_TEMPLATE_MANIFEST_DIR" ] || return 0
+    for manifest in "$APM_TEMPLATE_MANIFEST_DIR"/*.list; do
+        [ -f "$manifest" ] || continue
+        pkg="$(basename -- "$manifest" .list)"
+        [ -d "$APM_STATE_DIR/$pkg" ] && continue
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            if [ -f "$line" ] && [ ! -L "$line" ]; then
+                rm -f -- "$line" 2>/dev/null || true
+            fi
+        done < "$manifest"
+        rm -f -- "$manifest" 2>/dev/null || true
+    done
+}
+
 _repair_icon_paths
 
 for pkgdir in "$APM_STATE_DIR"/*/; do
@@ -261,10 +439,12 @@ for pkgdir in "$APM_STATE_DIR"/*/; do
     _link_applications "$pkgdir/entries/applications" "$APP_TARGET_DIR"
     _link_icons "$pkgdir/entries/icons" "$ICON_TARGET_DIR"
     _link_host_bins "$pkgdir/entries/bin" "$pkg"
+    _sync_package_templates "$pkgdir" "$pkg"
 done
 
 _cleanup_stale_host_bins
 _cleanup_stale_links
+_cleanup_stale_template_manifests
 
 # 缓存/失效链接清理统一交给后台 worker，不阻塞安装/卸载事务，也不持有 APM 锁。
 if command -v amber-pm-cache-refresh >/dev/null 2>&1; then
