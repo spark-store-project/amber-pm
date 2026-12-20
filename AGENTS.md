@@ -278,7 +278,9 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
    plan；overlayfs 组合 base 层与应用层后，`ace-run` 读取 plan（环境变量、挂载
    顺序）再通过 bwrap 进入环境执行命令。
 3. **集成**：安装/卸载后执行触发动作（`amber-pm-dstore-patch`、`amber-pm-desktop-fix`、
-   NVIDIA 配置、mime 数据库更新），对应旧版 apm 仓库包的 dpkg trigger。
+   NVIDIA 配置），对应旧版 apm 仓库包的 dpkg trigger。icon/desktop/mime/schema
+   缓存刷新与全盘失效链接清理交给 `amber-pm-cache-refresh --defer` 在后台合并执行，
+   不阻塞安装/卸载事务，也不继承 APM 并发锁。
    桌面文件非 Kylin 统一链接到 `/usr/local/share/applications`，Kylin 用
    `/usr/share/applications`；两个脚本使用同一个目标目录，避免同一个应用出现
    两个 desktop ID。`amber-pm-desktop-fix` 会迁移旧版 KDE 的

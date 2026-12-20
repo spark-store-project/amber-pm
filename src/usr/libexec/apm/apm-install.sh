@@ -3442,6 +3442,69 @@ apm_cmd_unhold() {
 # ---------------------------------------------------------------------------
 # 查询类命令
 # ---------------------------------------------------------------------------
+# 输出 list 查询的原始记录（| 分隔），供人类可读输出与 apm cli 共用：
+#   name repository candidate_version installed_version architecture automatic held upgradable local
+_apm_list_records() { # mode
+    local mode="$1" repo have_index=0
+    repo="$(apm_repo_dir_name)"
+    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] && have_index=1
+    if [ "$have_index" = "0" ] && [ "$mode" != "installed" ] && [ "$mode" != "manual" ]; then
+        log.warn "$(apm_t "本地还没有仓库索引，仅列出已安装的软件包（sudo apm update 可获取索引）" "No local repository index; listing installed packages only (run sudo apm update to fetch the index)")"
+    fi
+
+    local names name instv cand arch auto held upgradable local_only repo_field
+    if [ "$mode" = "all" ] && [ "$have_index" = "1" ]; then
+        names="$( { apm_repo_names; apm_db_list; } | sort -u )"
+    else
+        names="$(apm_db_list | sort -u)"
+    fi
+
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        instv=""
+        auto="0"
+        arch=""
+        held="0"
+        if apm_db_installed "$name"; then
+            instv="$(apm_db_version "$name")"
+            arch="$(apm_db_arch "$name")"
+            auto="$(apm_db_auto "$name" 2>/dev/null || echo 0)"
+            held="$(apm_db_held "$name" 2>/dev/null || echo 0)"
+        fi
+        cand=""
+        if [ "$have_index" = "1" ]; then
+            cand="$(apm_repo_version "$name" 2>/dev/null)"
+            [ -n "$arch" ] || arch="$(apm_repo_arch "$name" 2>/dev/null)"
+        fi
+
+        upgradable="0"
+        if [ -n "$instv" ] && [ -n "$cand" ] && [ "$held" != "1" ] &&
+            [ "$(apm_vercmp "$instv" "$cand")" = "-1" ]; then
+            upgradable="1"
+        fi
+        local_only="0"
+        [ -n "$instv" ] && [ -z "$cand" ] && local_only="1"
+        repo_field=""
+        [ -n "$cand" ] && repo_field="$repo"
+
+        case "$mode" in
+            installed | manual)
+                [ -n "$instv" ] || continue
+                [ "$mode" = "manual" ] && [ "$auto" = "1" ] && continue
+                ;;
+            upgradable)
+                [ "$upgradable" = "1" ] || continue
+                ;;
+            all)
+                [ -n "$instv" ] || [ -n "$cand" ] || continue
+                ;;
+        esac
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$name" "$repo_field" "$cand" "$instv" "$arch" \
+            "$auto" "$held" "$upgradable" "$local_only"
+    done <<< "$names"
+}
+
 apm_cmd_list() {
     # 行为对齐 apt list：默认列出所有可用软件包（已安装的带状态标记）
     local mode="all"
@@ -3460,43 +3523,16 @@ apm_cmd_list() {
         shift
     done
 
-    local repo have_index=0
+    local repo
     repo="$(apm_repo_dir_name)"
-    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] && have_index=1
-    if [ "$have_index" = "0" ] && [ "$mode" != "installed" ] && [ "$mode" != "manual" ]; then
-        log.warn "$(apm_t "本地还没有仓库索引，仅列出已安装的软件包（sudo apm update 可获取索引）" "No local repository index; listing installed packages only (run sudo apm update to fetch the index)")"
-    fi
-
     # apt list 输出的第一行
     printf '%sListing...%s\n' "$APM_C_DIM" "$APM_C_RESET"
 
-    local names name instv cand arch auto
-    if [ "$mode" = "all" ] && [ "$have_index" = "1" ]; then
-        names="$( { apm_repo_names; apm_db_list; } | sort -u )"
-    else
-        names="$(apm_db_list | sort -u)"
-    fi
-
-    while IFS= read -r name; do
+    local name repository cand instv arch auto held upgradable local_only
+    while IFS='|' read -r name repository cand instv arch auto held upgradable local_only; do
         [ -n "$name" ] || continue
-        instv=""
-        auto="0"
-        arch=""
-        if apm_db_installed "$name"; then
-            instv="$(apm_db_version "$name")"
-            arch="$(apm_db_arch "$name")"
-            auto="$(apm_db_auto "$name" 2>/dev/null || echo 0)"
-        fi
-        cand=""
-        if [ "$have_index" = "1" ]; then
-            cand="$(apm_repo_version "$name" 2>/dev/null)"
-            [ -n "$arch" ] || arch="$(apm_repo_arch "$name" 2>/dev/null)"
-        fi
-
         case "$mode" in
             installed | manual)
-                [ -n "$instv" ] || continue
-                [ "$mode" = "manual" ] && [ "$auto" = "1" ] && continue
                 if [ -n "$cand" ]; then
                     printf '%s%s%s/%s%s%s,now %s%s%s %s %s[installed%s]%s\n' \
                         "$APM_C_PKG" "$name" "$APM_C_RESET" \
@@ -3511,9 +3547,6 @@ apm_cmd_list() {
                 fi
                 ;;
             upgradable)
-                [ -n "$instv" ] && [ -n "$cand" ] || continue
-                [ "$(apm_db_held "$name")" = "1" ] && continue
-                [ "$(apm_vercmp "$instv" "$cand")" = "-1" ] || continue
                 printf '%s%s%s/%s%s%s %s%s%s %s %s[upgradable from: %s]%s\n' \
                     "$APM_C_PKG" "$name" "$APM_C_RESET" \
                     "$APM_C_REPO" "$repo" "$APM_C_RESET" \
@@ -3522,13 +3555,11 @@ apm_cmd_list() {
                 ;;
             all)
                 if [ -z "$instv" ]; then
-                    [ -n "$cand" ] || continue
                     printf '%s%s%s/%s%s%s %s%s%s %s\n' \
                         "$APM_C_PKG" "$name" "$APM_C_RESET" \
                         "$APM_C_REPO" "$repo" "$APM_C_RESET" \
                         "$APM_C_VER" "$cand" "$APM_C_RESET" "$arch"
-                elif [ -n "$cand" ] && [ "$(apm_db_held "$name")" != "1" ] &&
-                    [ "$(apm_vercmp "$instv" "$cand")" = "-1" ]; then
+                elif [ "$upgradable" = "1" ]; then
                     printf '%s%s%s/%s%s%s %s%s%s %s %s[upgradable from: %s]%s\n' \
                         "$APM_C_PKG" "$name" "$APM_C_RESET" \
                         "$APM_C_REPO" "$repo" "$APM_C_RESET" \
@@ -3548,7 +3579,7 @@ apm_cmd_list() {
                 fi
                 ;;
         esac
-    done <<< "$names"
+    done < <(_apm_list_records "$mode")
 }
 
 apm_cmd_search() {
@@ -3903,16 +3934,8 @@ apm_run_triggers() { # [remove]
         amber-pm-dstore-patch >/dev/null 2>&1 || log.warn "$(apm_t "amber-pm-dstore-patch 执行失败" "amber-pm-dstore-patch failed")"
     fi
     if command -v amber-pm-desktop-fix >/dev/null 2>&1; then
-        amber-pm-desktop-fix >/dev/null 2>&1 || log.warn "$(apm_t "amber-pm-desktop-fix 执行失败" "amber-pm-desktop-fix failed")"
-    fi
-    if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime ]; then
-        # 关掉并发锁 fd 再后台执行：否则这个可能比 apm 活得更久的进程会一直
-        # 占着安装锁，下一次 apm 命令就得等它退出。
-        local lockfd="${APM_LOCK_FD:-}"
-        (
-            if [ -n "$lockfd" ]; then eval "exec ${lockfd}>&-" 2>/dev/null; fi
-            update-mime-database /usr/share/mime >/dev/null 2>&1
-        ) &
+        APM_LOCK_FD="${APM_LOCK_FD:-}" amber-pm-desktop-fix >/dev/null 2>&1 ||
+            log.warn "$(apm_t "amber-pm-desktop-fix 执行失败" "amber-pm-desktop-fix failed")"
     fi
     # 为所有带 rootfs 的包配置 NVIDIA 驱动
     local d

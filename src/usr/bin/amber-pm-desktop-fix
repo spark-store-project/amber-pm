@@ -232,16 +232,21 @@ _repair_desktop_icon() { # desktop 文件
 
 _repair_icon_paths() {
     local f d
-    # 包内的桌面文件：只用 -type f 过滤，避免 sed -i 把符号链接替换成普通文件
-    while IFS= read -r -d '' f; do
-        _repair_desktop_icon "$f"
-    done < <(find "$APM_STATE_DIR" -path '*/entries/applications/*.desktop' -type f -print0 2>/dev/null)
+    # 只扫描各包的 entries/applications，避免遍历 files/core 里的整棵应用文件树。
+    for d in "$APM_STATE_DIR"/*/entries/applications; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*.desktop; do
+            [ -f "$f" ] || continue
+            _repair_desktop_icon "$f"
+        done
+    done
     # 桌面环境目录里的真实副本（部分发行版会复制而不是链接）
     for d in "$APP_TARGET_DIR" /usr/share/applications /usr/local/share/applications; do
         [ -d "$d" ] || continue
-        while IFS= read -r -d '' f; do
+        for f in "$d"/*.desktop; do
+            [ -f "$f" ] || continue
             _repair_desktop_icon "$f"
-        done < <(find "$d" -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null)
+        done
     done
     return 0
 }
@@ -261,8 +266,9 @@ done
 _cleanup_stale_host_bins
 _cleanup_stale_links
 
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$APP_TARGET_DIR" >/dev/null 2>&1 &
+# 缓存/失效链接清理统一交给后台 worker，不阻塞安装/卸载事务，也不持有 APM 锁。
+if command -v amber-pm-cache-refresh >/dev/null 2>&1; then
+    amber-pm-cache-refresh --defer >/dev/null 2>&1 || true
 fi
 
 exit 0

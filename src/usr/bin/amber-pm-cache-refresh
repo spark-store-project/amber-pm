@@ -1,0 +1,150 @@
+#!/bin/bash
+# =============================================================================
+# amber-pm-cache-refresh —— 延迟刷新 APM 安装/卸载后的桌面缓存
+#
+# 安装/卸载事务只负责包数据库和必要链接；icon/desktop/mime/schema 缓存属于
+# 派生数据，失败不应影响事务。`--defer` 只投递一个合并请求：
+#   * 记录 dirty 标记，并由 systemd transient timer 或脱离的子进程执行；
+#   * worker 自己申请独立锁，不继承 APM 的并发锁，也不会阻塞下一条 apm 命令；
+#   * 只刷新 APM 包实际使用的 icon 主题，并清理 APM 相关的失效链接；
+#   * 以低 I/O 优先级后台运行，机械硬盘上不抢占安装/卸载前台。
+# =============================================================================
+
+APM_STATE_DIR="${APM_STATE_DIR:-/var/lib/apm}"
+APM_STATE_DIR="${APM_STATE_DIR%/}"
+DIRTY_FILE="$APM_STATE_DIR/.cache-refresh-dirty"
+LOCK_FILE="$APM_STATE_DIR/.cache-refresh.lock"
+
+refresh_stale_links() {
+    find /usr/share/applications -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/icons -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/mime/packages -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/glib-2.0 -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/dbus-1/services -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/fcitx -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/help -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/locale -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/lib/mozilla/plugins -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/polkit-1/actions -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /usr/share/fonts -xtype l -exec unlink {} \; 2>/dev/null || true
+    find /etc/fonts/conf.d -xtype l -exec unlink {} \; 2>/dev/null || true
+}
+
+refresh_icon_caches() {
+    local root entries_dir theme target base theme_dir
+    local -A themes=()
+    for root in "$APM_STATE_DIR" "$APM_STATE_DIR/apm/files/ace-env/var/lib/apm"; do
+        [ -d "$root" ] || continue
+        for entries_dir in "$root"/*/entries/icons; do
+            [ -d "$entries_dir" ] || continue
+            for target in "$entries_dir"/*; do
+                [ -d "$target" ] || continue
+                theme="$(basename -- "$target")"
+                themes[$theme]=1
+            done
+        done
+    done
+
+    local -a theme_dirs=()
+    for theme in "${!themes[@]}"; do
+        for base in /usr/share/icons /usr/local/share/icons; do
+            theme_dir="$base/$theme"
+            [ -d "$theme_dir" ] && theme_dirs+=("$theme_dir")
+        done
+    done
+
+    if [ ${#theme_dirs[@]} -gt 0 ] && command -v update-icon-caches >/dev/null 2>&1; then
+        update-icon-caches "${theme_dirs[@]}" >/dev/null 2>&1 || true
+    elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        for theme_dir in "${theme_dirs[@]}"; do
+            [ -f "$theme_dir/index.theme" ] || continue
+            gtk-update-icon-cache -q -t -f "$theme_dir" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+refresh_desktop_caches() {
+    local dir
+    for dir in /usr/share/applications /usr/local/share/applications; do
+        [ -d "$dir" ] || continue
+        command -v update-desktop-database >/dev/null 2>&1 &&
+            update-desktop-database "$dir" >/dev/null 2>&1 || true
+    done
+    if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime ]; then
+        update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+    fi
+    if command -v glib-compile-schemas >/dev/null 2>&1 && [ -d /usr/share/glib-2.0/schemas ]; then
+        glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
+    fi
+}
+
+refresh_caches() {
+    refresh_stale_links
+    refresh_icon_caches
+    refresh_desktop_caches
+}
+
+run_worker() {
+    mkdir -p "$APM_STATE_DIR" 2>/dev/null || exit 0
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$LOCK_FILE" || exit 0
+        flock -w 300 9 || exit 0
+    fi
+    command -v ionice >/dev/null 2>&1 && ionice -c 3 -p $$ >/dev/null 2>&1 || true
+    command -v renice >/dev/null 2>&1 && renice 19 -p $$ >/dev/null 2>&1 || true
+
+    while [ -e "$DIRTY_FILE" ]; do
+        rm -f "$DIRTY_FILE" 2>/dev/null || true
+        refresh_caches
+    done
+}
+
+defer_refresh() {
+    mkdir -p "$APM_STATE_DIR" 2>/dev/null || return 0
+    : >> "$DIRTY_FILE" 2>/dev/null || return 0
+    local self
+    self="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+
+    if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        if systemd-run --quiet --collect \
+            --unit="amber-pm-cache-refresh-$$-${RANDOM:-0}" \
+            --on-active=2s \
+            --property=Nice=19 \
+            --property=IOSchedulingClass=idle \
+            --setenv="APM_STATE_DIR=$APM_STATE_DIR" \
+            -- "$self" --run >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    (
+        lockfd="${APM_LOCK_FD:-}"
+        if [ -n "$lockfd" ]; then
+            eval "exec ${lockfd}>&-" 2>/dev/null || true
+        fi
+        exec </dev/null >/dev/null 2>&1
+        if command -v setsid >/dev/null 2>&1; then
+            setsid nice -n 19 "$self" --run &
+        else
+            nice -n 19 "$self" --run &
+        fi
+        disown 2>/dev/null || true
+    )
+    return 0
+}
+
+case "${1:---run}" in
+    --defer) defer_refresh ;;
+    --run | "") run_worker ;;
+    -h | --help)
+        cat <<'EOF'
+用法:
+  amber-pm-cache-refresh --defer   # 投递后台刷新请求（推荐）
+  amber-pm-cache-refresh --run     # 立即执行一次刷新
+EOF
+        ;;
+    *)
+        echo "amber-pm-cache-refresh: 未知参数: $1" >&2
+        exit 1
+        ;;
+esac

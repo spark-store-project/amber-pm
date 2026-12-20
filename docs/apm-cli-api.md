@@ -6,7 +6,102 @@
 apm --help-cli
 ```
 
-查看入口说明。本文描述配置格式、层级/挂载全景图和 `apm cli config` 子命令。
+查看入口说明。本文描述机器可读查询接口、配置格式、层级/挂载全景图和
+`apm cli config` 子命令。
+
+## 查询接口（机器可读）
+
+外部 GUI/脚本不要解析 `apm list/search/show` 等面向人类的输出；这些命令的
+排版、颜色和语言都可能变化。对接请使用 `apm cli` 下的查询命令：
+
+```text
+apm cli capabilities
+apm cli list [--installed|--upgradable|--manual-installed|--all] [--json]
+apm cli show <包名>... [--json]
+apm cli search <关键词>... [--json]
+apm cli entries <包名>... [--json]
+```
+
+约定：
+
+- 查询命令默认输出 JSON，`--json` 可省略或显式指定；stdout 只包含 JSON，
+  日志/警告/错误走 stderr，且不包含终端颜色；
+- 所有 JSON 顶层都有 `schema` 字段（当前为 `1`），成功返回 0，参数或
+  查询失败返回非零；
+- `capabilities` 返回 `apm_version` 和可用 `commands`，调用方可据此做能力
+  探测；旧版 APM 不支持某条 `apm cli` 命令时，调用方应降级到旧的解析方式，
+  不要直接假定接口存在；
+- `apm launch`、`apm download --print-uris`、`apm ssinstall` 仍是脚本可用的
+  稳定操作命令；它们的状态在退出码，stdout 只保留必要的数据。
+
+### `apm cli list`
+
+```json
+{
+  "schema": 1,
+  "command": "list",
+  "mode": "installed",
+  "packages": [
+    {
+      "name": "steam",
+      "repository": "arm64-apm",
+      "candidate_version": "1.0",
+      "installed_version": "1.0",
+      "architecture": "all",
+      "installed": true,
+      "automatic": false,
+      "held": false,
+      "upgradable": false,
+      "local": false
+    }
+  ]
+}
+```
+
+`repository`、`candidate_version`、`installed_version` 在没有对应信息时为
+`null`；`local=true` 表示已安装但仓库索引中没有该包。`--upgradable` 已经
+排除 hold 和同版本项。
+
+### `apm cli show`
+
+输出 `packages` 数组，每项包含 `name`、`installed`、`installed_version`、
+`candidate_version`、`repository`、`version`、`architecture`、
+`description`、`files_count` 和原始控制字段 `fields`。`version` 已安装时为
+安装版本，否则为仓库候选版本；`fields` 中的 `Description` 已合并续行。
+
+### `apm cli search`
+
+输出匹配仓库索引及本地已安装包的 `packages` 数组；每项包含 `name`、
+`repository`、`version`、`description`、`installed`、`local`。
+
+### `apm cli entries`
+
+输出一个或多个已安装包的入口信息，避免外部脚本直接扫描 `/var/lib/apm` 布局：
+
+```json
+{
+  "schema": 1,
+  "command": "entries",
+  "packages": [
+    {
+      "package": "fake-app",
+      "applications": [
+        {
+          "file": "/var/lib/apm/fake-app/entries/applications/fake-app.desktop",
+          "desktop_id": "fake-app.desktop",
+          "name": "Fake App",
+          "icon": "fake-app",
+          "exec": "fake-app %U",
+          "no_display": false,
+          "hidden": false
+        }
+      ],
+      "icons": ["/var/lib/apm/fake-app/entries/icons/hicolor/48x48/apps/fake-app.png"],
+      "bins": ["/var/lib/apm/fake-app/entries/bin/fake-app"]
+    }
+  ]
+}
+```
 
 ## 配置文件位置
 

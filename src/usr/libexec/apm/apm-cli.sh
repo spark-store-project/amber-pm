@@ -10,12 +10,23 @@ apm_cli_help() {
 APM CLI interface (for GUI managers and scripts)
 
 Usage:
+  apm cli capabilities
+  apm cli list [--installed|--upgradable|--manual-installed|--all] [--json]
+  apm cli show <package>... [--json]
+  apm cli search <keyword>... [--json]
+  apm cli entries <package>... [--json]
   apm cli config show <package> [--json]
   apm cli config validate <package>
   apm cli config apply <package> <config.json|->
   apm cli config reset <package>
   apm cli config path <package>
   apm cli help
+
+Query commands print machine-readable JSON on stdout and never include
+terminal colors. Errors and warnings go to stderr. `capabilities` reports
+the interface schema/version and supported commands so callers can feature
+detect newer APM versions. When the interface is unavailable, external
+callers should fall back to the previous human-command parsing.
 
 User config path:
   ${XDG_CONFIG_HOME:-$HOME/.config}/apm/packages/<package>/config.json
@@ -185,11 +196,377 @@ apm_cli_config() {
     esac
 }
 
+apm_cli_capabilities() {
+    jq -nc --arg version "$APM_VERSION" '{
+        schema: 1,
+        command: "capabilities",
+        apm_version: $version,
+        formats: ["json"],
+        commands: ["capabilities", "list", "show", "search", "entries", "config"]
+    }'
+}
+
+apm_cli_list() {
+    local mode="all"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --installed) mode="installed" ;;
+            --upgradable) mode="upgradable" ;;
+            --manual-installed) mode="manual" ;;
+            --all | --all-versions | -a) mode="all" ;;
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli list [--installed|--upgradable|--manual-installed|--all] [--json]" "Usage: apm cli list [--installed|--upgradable|--manual-installed|--all] [--json]")"
+                return 0
+                ;;
+            *) log.error "$(printf "$(apm_t "未知选项: %s" "Unknown option: %s")" "$1")"; return 1 ;;
+        esac
+        shift
+    done
+
+    _apm_list_records "$mode" | jq -R -s --arg mode "$mode" '
+        split("\n")
+        | map(select(length > 0) | split("|") | {
+            name: .[0],
+            repository: (if .[1] == "" then null else .[1] end),
+            candidate_version: (if .[2] == "" then null else .[2] end),
+            installed_version: (if .[3] == "" then null else .[3] end),
+            architecture: (if .[4] == "" then null else .[4] end),
+            installed: (.[3] != ""),
+            automatic: (.[5] == "1"),
+            held: (.[6] == "1"),
+            upgradable: (.[7] == "1"),
+            local: (.[8] == "1")
+        })
+        | {schema: 1, command: "list", mode: $mode, packages: .}'
+}
+
+apm_cli_show() {
+    local -a packages=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli show <包名>... [--json]" "Usage: apm cli show <package>... [--json]")"
+                return 0
+                ;;
+            -*) log.error "$(printf "$(apm_t "未知选项: %s" "Unknown option: %s")" "$1")"; return 1 ;;
+            *) packages+=("$1") ;;
+        esac
+        shift
+    done
+    [ ${#packages[@]} -gt 0 ] || {
+        log.error "$(apm_t "请指定软件包" "Please specify package(s)")"
+        return 1
+    }
+
+    local expanded_out
+    expanded_out="$(apm_expand_pkg_patterns both "${packages[@]}")" || return 1
+
+    local -a objects=()
+    local p line key val cur stanza fields_json obj
+    local -a jqargs=() order=()
+    local -A fields=()
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        stanza="$(apm_repo_stanza "$p")"
+        if [ -z "$stanza" ] && apm_db_installed "$p"; then
+            stanza="$(cat "$(apm_db_pkg_dir "$p")/status")"
+        elif [ -z "$stanza" ]; then
+            log.error "$(printf "$(apm_t "未知软件包: %s" "Unknown package: %s")" "$p")"
+            return 1
+        fi
+
+        jqargs=()
+        order=()
+        fields=()
+        cur=""
+        while IFS= read -r line; do
+            case "$line" in
+                ' '* | '	'*)
+                    [ -n "$cur" ] || continue
+                    val="${line#"${line%%[![:space:]]*}"}"
+                    fields[$cur]="${fields[$cur]} $val"
+                    ;;
+                *:*)
+                    key="${line%%:*}"
+                    val="${line#"$key:"}"
+                    val="${val# }"
+                    if [ -z "${fields[$key]+x}" ]; then
+                        order+=("$key")
+                    fi
+                    fields[$key]="$val"
+                    cur="$key"
+                    ;;
+            esac
+        done <<< "$stanza"
+        for key in "${order[@]}"; do
+            jqargs+=(--arg "$key" "${fields[$key]}")
+        done
+        fields_json="$(jq -nc "${jqargs[@]}" '$ARGS.named')" || return 1
+
+        local installed=false instv="" cand="" files_count=0 repo_name=""
+        if apm_db_installed "$p"; then
+            installed=true
+            instv="$(apm_db_version "$p" 2>/dev/null || true)"
+            files_count="$(apm_db_files_count "$p" 2>/dev/null || echo 0)"
+        fi
+        cand="$(apm_repo_version "$p" 2>/dev/null || true)"
+        [ -n "$cand" ] && repo_name="$(apm_repo_dir_name)"
+        case "$files_count" in '' | *[!0-9]*) files_count=0 ;; esac
+
+        local version="${instv:-$cand}"
+        local architecture="${fields[Architecture]:-}"
+        if [ -z "$architecture" ]; then
+            architecture="$(apm_db_arch "$p" 2>/dev/null || true)"
+        fi
+        local description="${fields[Description]:-}"
+        obj="$(jq -nc \
+            --arg name "$p" \
+            --argjson installed "$installed" \
+            --arg installed_version "$instv" \
+            --arg candidate_version "$cand" \
+            --arg repository "$repo_name" \
+            --arg version "$version" \
+            --arg architecture "$architecture" \
+            --arg description "$description" \
+            --argjson files_count "$files_count" \
+            --argjson fields "$fields_json" '{
+                name: $name,
+                installed: $installed,
+                installed_version: (if $installed_version == "" then null else $installed_version end),
+                candidate_version: (if $candidate_version == "" then null else $candidate_version end),
+                repository: (if $repository == "" then null else $repository end),
+                version: $version,
+                architecture: $architecture,
+                description: $description,
+                files_count: $files_count,
+                fields: $fields
+            }')" || return 1
+        objects+=("$obj")
+    done <<< "$expanded_out"
+
+    if [ ${#objects[@]} -gt 0 ]; then
+        printf '%s\n' "${objects[@]}" | jq -s '{schema: 1, command: "show", packages: .}'
+    else
+        printf '{"schema":1,"command":"show","packages":[]}\n'
+    fi
+}
+
+_apm_cli_search_records() { # keyword
+    local kw="$1" repo installed_names p instv
+    repo="$(apm_repo_dir_name)"
+    installed_names="$(apm_db_list 2>/dev/null || true)"
+    if [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ]; then
+        awk -v kw="$kw" -v repo="$repo" -v installed="$installed_names" '
+            BEGIN {
+                RS = ""; FS = "\n"; kw = tolower(kw)
+                n = split(installed, names, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (names[i] != "") is_installed[names[i]] = 1
+                }
+            }
+            {
+                if (index(tolower($0), kw) == 0) next
+                name = ""; ver = ""; desc = ""; indesc = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^Package: /) {
+                        name = substr($i, 10)
+                        indesc = 0
+                    } else if ($i ~ /^Version: /) {
+                        ver = substr($i, 10)
+                        indesc = 0
+                    } else if ($i ~ /^Description: /) {
+                        desc = substr($i, 14)
+                        indesc = 1
+                    } else if (indesc && $i ~ /^[ \t]/) {
+                        line = $i
+                        sub(/^[ \t]+/, "", line)
+                        desc = desc " " line
+                    } else if (indesc) {
+                        indesc = 0
+                    }
+                }
+                if (name == "") next
+                gsub(/[\t\r]/, " ", desc)
+                printf "%s\t%s\t%s\t%s\t%s\t0\n", name, repo, ver, desc, \
+                    (name in is_installed ? "1" : "0")
+            }' "$APM_PACKAGES_FILE"
+    fi
+
+    # 只补充不在仓库里的本地已安装包；仓库命中的上面已经输出。
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ -n "$(apm_repo_version "$p" 2>/dev/null || true)" ] && continue
+        instv="$(apm_db_version "$p" 2>/dev/null || true)"
+        printf '%s\t\t%s\t\t1\t1\n' "$p" "$instv"
+    done < <(printf '%s\n' "$installed_names" | awk -v kw="$kw" '
+        BEGIN { kw = tolower(kw) }
+        index(tolower($0), kw) > 0 { print }
+    ')
+}
+
+apm_cli_search() {
+    local -a words=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli search <关键词>... [--json]" "Usage: apm cli search <keyword>... [--json]")"
+                return 0
+                ;;
+            -*) log.error "$(printf "$(apm_t "未知选项: %s" "Unknown option: %s")" "$1")"; return 1 ;;
+            *) words+=("$1") ;;
+        esac
+        shift
+    done
+    [ ${#words[@]} -gt 0 ] || {
+        log.error "$(apm_t "请给出搜索关键词" "Please provide search keywords")"
+        return 1
+    }
+    local kw="${words[*]}"
+    _apm_cli_search_records "$kw" | jq -R -s --arg keyword "$kw" '
+        split("\n")
+        | map(select(length > 0) | split("\t") | {
+            name: .[0],
+            repository: (if .[1] == "" then null else .[1] end),
+            version: .[2],
+            description: .[3],
+            installed: (.[4] == "1"),
+            local: (.[5] == "1")
+        })
+        | {schema: 1, command: "search", keyword: $keyword, packages: .}'
+}
+
+_apm_cli_entries_one() { # package
+    local pkg="$1"
+    local apps_dir="$APM_STATE_DIR/$pkg/entries/applications"
+    local icons_dir="$APM_STATE_DIR/$pkg/entries/icons"
+    local bins_dir="$APM_STATE_DIR/$pkg/entries/bin"
+    local applications_dir=false
+    [ -d "$apps_dir" ] && applications_dir=true
+    local -a app_objects=() icon_paths=() bin_paths=()
+    local f desktop_id name icon exec no_display hidden obj
+    if [ -d "$apps_dir" ]; then
+        while IFS= read -r -d '' f; do
+            desktop_id="$(basename -- "$f")"
+            name="$(awk -F= '/^Name=/{sub(/^Name=/, ""); print; exit}' "$f" 2>/dev/null || true)"
+            icon="$(awk -F= '/^Icon=/{sub(/^Icon=/, ""); print; exit}' "$f" 2>/dev/null || true)"
+            exec="$(awk -F= '/^Exec=/{sub(/^Exec=/, ""); print; exit}' "$f" 2>/dev/null || true)"
+            no_display=false
+            hidden=false
+            grep -qi '^NoDisplay=true' "$f" 2>/dev/null && no_display=true
+            grep -qi '^Hidden=true' "$f" 2>/dev/null && hidden=true
+            obj="$(jq -nc \
+                --arg file "$f" \
+                --arg desktop_id "$desktop_id" \
+                --arg name "$name" \
+                --arg icon "$icon" \
+                --arg exec "$exec" \
+                --argjson no_display "$no_display" \
+                --argjson hidden "$hidden" '{
+                    file: $file,
+                    desktop_id: $desktop_id,
+                    name: $name,
+                    icon: $icon,
+                    exec: $exec,
+                    no_display: $no_display,
+                    hidden: $hidden
+                }')" || return 1
+            app_objects+=("$obj")
+        done < <(find "$apps_dir" -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null | sort -z)
+    fi
+    if [ -d "$icons_dir" ]; then
+        while IFS= read -r -d '' f; do
+            icon_paths+=("$f")
+        done < <(find "$icons_dir" -type f -print0 2>/dev/null | sort -z)
+    fi
+    if [ -d "$bins_dir" ]; then
+        while IFS= read -r -d '' f; do
+            bin_paths+=("$f")
+        done < <(find "$bins_dir" -maxdepth 1 -type f -print0 2>/dev/null | sort -z)
+    fi
+
+    local apps_json icons_json bins_json
+    if [ ${#app_objects[@]} -gt 0 ]; then
+        apps_json="$(printf '%s\n' "${app_objects[@]}" | jq -s '.')"
+    else
+        apps_json='[]'
+    fi
+    if [ ${#icon_paths[@]} -gt 0 ]; then
+        icons_json="$(printf '%s\n' "${icon_paths[@]}" | jq -R -s 'split("\n") | map(select(length > 0))')"
+    else
+        icons_json='[]'
+    fi
+    if [ ${#bin_paths[@]} -gt 0 ]; then
+        bins_json="$(printf '%s\n' "${bin_paths[@]}" | jq -R -s 'split("\n") | map(select(length > 0))')"
+    else
+        bins_json='[]'
+    fi
+    jq -nc \
+        --arg package "$pkg" \
+        --argjson applications_dir "$applications_dir" \
+        --argjson applications "$apps_json" \
+        --argjson icons "$icons_json" \
+        --argjson bins "$bins_json" '{
+            package: $package,
+            applications_dir: $applications_dir,
+            applications: $applications,
+            icons: $icons,
+            bins: $bins
+        }'
+}
+
+apm_cli_entries() {
+    local -a packages=()
+    local p
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli entries <包名>... [--json]" "Usage: apm cli entries <package>... [--json]")"
+                return 0
+                ;;
+            -*) log.error "$(printf "$(apm_t "未知选项: %s" "Unknown option: %s")" "$1")"; return 1 ;;
+            *) packages+=("$1") ;;
+        esac
+        shift
+    done
+    [ ${#packages[@]} -gt 0 ] || {
+        log.error "$(apm_t "请指定软件包" "Please specify package(s)")"
+        return 1
+    }
+    for p in "${packages[@]}"; do
+        _apm_cli_pkg_check "$p" || return 1
+        [ -d "$APM_STATE_DIR/$p" ] || {
+            log.error "$(printf "$(apm_t "未安装: %s" "Not installed: %s")" "$p")"
+            return 1
+        }
+    done
+
+    local -a objects=()
+    local obj
+    for p in "${packages[@]}"; do
+        obj="$(_apm_cli_entries_one "$p")" || return 1
+        objects+=("$obj")
+    done
+    printf '%s\n' "${objects[@]}" | jq -s '{
+        schema: 1,
+        command: "entries",
+        packages: .
+    }'
+}
+
 apm_cli() {
     local sub="${1:-}"
     [ -n "$sub" ] || { apm_cli_help; return 1; }
     shift
     case "$sub" in
+        capabilities) apm_cli_capabilities ;;
+        list) apm_cli_list "$@" ;;
+        show) apm_cli_show "$@" ;;
+        search) apm_cli_search "$@" ;;
+        entries) apm_cli_entries "$@" ;;
         config) apm_cli_config "$@" ;;
         help | --help | -h) apm_cli_help ;;
         *) log.error "$(printf "$(apm_t "未知 cli 子命令: %s" "Unknown cli subcommand: %s")" "$sub")"; return 1 ;;
