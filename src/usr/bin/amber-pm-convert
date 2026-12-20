@@ -792,16 +792,23 @@ process_desktop_file() {
 # 从主 desktop 的 Exec= 推断主机命令：
 #   Exec=apm run steam /usr/bin/steam %U  -> steam
 #   Exec=/usr/bin/steam %U                -> steam
-# 只接受与包名完全相同的命令，避免把 wps 的 pdf/et/wpp 等辅助入口都装到主机；
-# 其它情况请用 --host-bin 明确指定。
+# 有多个 desktop 时只接受与包名完全相同的命令，避免把 wps 的 pdf/et/wpp 等
+# 辅助入口都装到主机；只有一个 desktop 时直接采用它推断出的命令（包名可能是
+# 倒置域名，与可执行文件名不一致）。其它情况请用 --host-bin 明确指定。
 infer_host_bins_from_desktop() {
     local dir="$PKG_BUILD_DIR/var/lib/apm/$NEW_PKGNAME/entries/applications"
     [ -d "$dir" ] || return 0
-    local f line cmd name
+    local f line cmd name single=0
     local -a argv=()
+    local -a desktop_files=()
     while IFS= read -r -d '' f; do
         grep -qi '^NoDisplay=true' "$f" && continue
         grep -qi '^Hidden=true' "$f" && continue
+        desktop_files+=("$f")
+    done < <(find "$dir" -type f -name '*.desktop' -print0 2>/dev/null)
+    [ ${#desktop_files[@]} -eq 1 ] && single=1
+
+    for f in "${desktop_files[@]}"; do
         line="$(awk '
             BEGIN { in_main = 0 }
             /^\[Desktop Entry\][[:space:]]*$/ { in_main = 1; next }
@@ -829,10 +836,12 @@ infer_host_bins_from_desktop() {
             '' | apm | env | sh | bash | python* | flatpak | bwrap | -* | *=*) continue ;;
         esac
         name="$(basename -- "$cmd")"
-        [ "$name" = "$NEW_PKGNAME" ] || continue
+        if [ "$single" != 1 ]; then
+            [ "$name" = "$NEW_PKGNAME" ] || continue
+        fi
         add_host_bin "$name" || continue
         log.info "从 desktop 自动识别主机命令: $name"
-    done < <(find "$dir" -type f -name '*.desktop' -print0 2>/dev/null)
+    done
 }
 
 # 手动转换时询问是否生成主机命令；自动转换默认从 desktop 推断

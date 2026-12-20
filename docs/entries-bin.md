@@ -65,8 +65,10 @@ amber-pm-convert --base amber-pm-bookworm /path/to/steam.deb
 - 去掉 `%U`/`%f`/`%i` 等 field code；
 - `Exec=apm run <包名> /usr/bin/steam` 取 `/usr/bin/steam`，
   `Exec=/usr/bin/steam %U` 也取 `/usr/bin/steam`；
-- 取 basename 后必须**与包名完全相同**才会生成，例如包 `steam`、命令 `steam`；
-  包 `wps-office` 的 `wps`/`et`/`wpp`/`pdf` 不会自动生成；
+- 有多个 desktop 时，取 basename 后必须**与包名完全相同**才会生成，例如包
+  `steam`、命令 `steam`；包 `wps-office` 的 `wps`/`et`/`wpp`/`pdf` 不会自动生成；
+- 只有一个 desktop 时直接采用它推断出的命令，不再要求与包名一致，
+  以兼容包名为倒置域名（如 `com.example.App`）的应用；
 - `NoDisplay=true` / `Hidden=true` 的 desktop 跳过；
 - 没推断出来时不会生成，可用 `--host-bin` 明确指定。
 

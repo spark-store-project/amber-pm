@@ -3532,13 +3532,32 @@ apm_cmd_list() {
 
 apm_cmd_search() {
     [ $# -gt 0 ] || die "$(apm_t "请给出搜索关键词" "Please provide search keywords")"
-    local kw="$*" repo
+    local kw="$*" repo installed_names p
     repo="$(apm_repo_dir_name)"
+    installed_names="$(apm_db_list 2>/dev/null || true)"
+
+    # 只在输出到终端且未设置 NO_COLOR 时上色；管道/重定向/日志保持纯文本。
+    local c_pkg="" c_repo="" c_ver="" c_inst="" c_reset=""
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+        c_pkg=$'\033[1;32m'
+        c_repo=$'\033[36m'
+        c_ver=$'\033[33m'
+        c_inst=$'\033[1;32m'
+        c_reset=$'\033[0m'
+    fi
 
     # 一次 awk 扫描仓库索引并直接输出结果，避免“先输出完整 stanza、再解析一遍”
     if [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ]; then
-        awk -v kw="$kw" -v repo="$repo" '
-            BEGIN { RS = ""; FS = "\n"; kw = tolower(kw) }
+        awk -v kw="$kw" -v repo="$repo" -v installed="$installed_names" \
+            -v c_pkg="$c_pkg" -v c_repo="$c_repo" -v c_ver="$c_ver" \
+            -v c_inst="$c_inst" -v c_reset="$c_reset" '
+            BEGIN {
+                RS = ""; FS = "\n"; kw = tolower(kw)
+                n = split(installed, names, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (names[i] != "") is_installed[names[i]] = 1
+                }
+            }
             {
                 if (index(tolower($0), kw) == 0) next
                 name = ""; ver = ""; desc = ""; indesc = 0
@@ -3560,15 +3579,28 @@ apm_cmd_search() {
                         indesc = 0
                     }
                 }
-                printf "%s/%s %s - %s\n", name, repo, ver, desc
+                if (name == "") next
+                tag = ""
+                if (name in is_installed) tag = " " c_inst "[installed]" c_reset
+                printf "%s%s%s/%s%s%s %s%s%s%s\n", \
+                    c_pkg, name, c_reset, c_repo, repo, c_reset, c_ver, ver, c_reset, tag
+                if (desc != "") printf "  %s\n", desc
+                printf "\n"
             }' "$APM_PACKAGES_FILE"
     fi
 
-    # 已安装包也提示；一次 awk 处理，避免每个包都启动一个 grep
-    apm_db_list | awk -v kw="$kw" '
+    # 只提示不在仓库里的已安装包；仓库里命中的上面已经带 [installed] 显示。
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        [ -n "$(apm_repo_version "$p" 2>/dev/null || true)" ] && continue
+        printf '%s%s%s %s%s%s%s [installed]%s\n\n' \
+            "$c_pkg" "$p" "$c_reset" "$c_ver" \
+            "$(apm_db_version "$p" 2>/dev/null || true)" "$c_reset" \
+            "$c_inst" "$c_reset"
+    done < <(printf '%s\n' "$installed_names" | awk -v kw="$kw" '
         BEGIN { kw = tolower(kw) }
-        index(tolower($0), kw) > 0 { print $0 " [installed]" }
-    '
+        index(tolower($0), kw) > 0 { print }
+    ')
 }
 
 apm_cmd_show() {
