@@ -277,6 +277,31 @@ log.debug() {
         printf '[DEBUG]: %s\n' "$*" >&2
     fi
 }
+
+# 查询类命令（list/search/show/policy/depends/rdepends/log）的输出样式：
+# 只在 stdout 是终端且未设置 NO_COLOR 时启用；管道/重定向保持纯文本。
+APM_C_RESET=""
+APM_C_BOLD=""
+APM_C_DIM=""
+APM_C_KEY=""
+APM_C_PKG=""
+APM_C_REPO=""
+APM_C_VER=""
+APM_C_OK=""
+APM_C_WARN=""
+APM_C_ERR=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    APM_C_RESET=$'\033[0m'
+    APM_C_BOLD=$'\033[1m'
+    APM_C_DIM=$'\033[2m'
+    APM_C_KEY=$'\033[36m'
+    APM_C_PKG=$'\033[1;32m'
+    APM_C_REPO=$'\033[36m'
+    APM_C_VER=$'\033[33m'
+    APM_C_OK=$'\033[1;32m'
+    APM_C_WARN=$'\033[33m'
+    APM_C_ERR=$'\033[31m'
+fi
 die() {
     log.error "$*"
     exit 1

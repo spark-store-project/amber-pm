@@ -3468,7 +3468,7 @@ apm_cmd_list() {
     fi
 
     # apt list 输出的第一行
-    printf 'Listing...\n'
+    printf '%sListing...%s\n' "$APM_C_DIM" "$APM_C_RESET"
 
     local names name instv cand arch auto
     if [ "$mode" = "all" ] && [ "$have_index" = "1" ]; then
@@ -3498,32 +3498,53 @@ apm_cmd_list() {
                 [ -n "$instv" ] || continue
                 [ "$mode" = "manual" ] && [ "$auto" = "1" ] && continue
                 if [ -n "$cand" ]; then
-                    printf '%s/%s,now %s %s [installed%s]\n' "$name" "$repo" "$instv" "$arch" \
-                        "$([ "$auto" = "1" ] && printf ',automatic')"
+                    printf '%s%s%s/%s%s%s,now %s%s%s %s %s[installed%s]%s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" \
+                        "$APM_C_REPO" "$repo" "$APM_C_RESET" \
+                        "$APM_C_VER" "$instv" "$APM_C_RESET" "$arch" \
+                        "$APM_C_OK" "$([ "$auto" = "1" ] && printf ',automatic')" "$APM_C_RESET"
                 else
-                    printf '%s/now %s %s [installed%s,local]\n' "$name" "$instv" "$arch" \
-                        "$([ "$auto" = "1" ] && printf ',automatic')"
+                    printf '%s%s%s%s/now%s %s%s%s %s %s[installed%s,local]%s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" "$APM_C_DIM" "$APM_C_RESET" \
+                        "$APM_C_VER" "$instv" "$APM_C_RESET" "$arch" \
+                        "$APM_C_OK" "$([ "$auto" = "1" ] && printf ',automatic')" "$APM_C_RESET"
                 fi
                 ;;
             upgradable)
                 [ -n "$instv" ] && [ -n "$cand" ] || continue
                 [ "$(apm_db_held "$name")" = "1" ] && continue
                 [ "$(apm_vercmp "$instv" "$cand")" = "-1" ] || continue
-                printf '%s/%s %s %s [upgradable from: %s]\n' "$name" "$repo" "$cand" "$arch" "$instv"
+                printf '%s%s%s/%s%s%s %s%s%s %s %s[upgradable from: %s]%s\n' \
+                    "$APM_C_PKG" "$name" "$APM_C_RESET" \
+                    "$APM_C_REPO" "$repo" "$APM_C_RESET" \
+                    "$APM_C_VER" "$cand" "$APM_C_RESET" "$arch" \
+                    "$APM_C_WARN" "$instv" "$APM_C_RESET"
                 ;;
             all)
                 if [ -z "$instv" ]; then
                     [ -n "$cand" ] || continue
-                    printf '%s/%s %s %s\n' "$name" "$repo" "$cand" "$arch"
+                    printf '%s%s%s/%s%s%s %s%s%s %s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" \
+                        "$APM_C_REPO" "$repo" "$APM_C_RESET" \
+                        "$APM_C_VER" "$cand" "$APM_C_RESET" "$arch"
                 elif [ -n "$cand" ] && [ "$(apm_db_held "$name")" != "1" ] &&
                     [ "$(apm_vercmp "$instv" "$cand")" = "-1" ]; then
-                    printf '%s/%s %s %s [upgradable from: %s]\n' "$name" "$repo" "$cand" "$arch" "$instv"
+                    printf '%s%s%s/%s%s%s %s%s%s %s %s[upgradable from: %s]%s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" \
+                        "$APM_C_REPO" "$repo" "$APM_C_RESET" \
+                        "$APM_C_VER" "$cand" "$APM_C_RESET" "$arch" \
+                        "$APM_C_WARN" "$instv" "$APM_C_RESET"
                 elif [ -n "$cand" ]; then
-                    printf '%s/%s,now %s %s [installed%s]\n' "$name" "$repo" "$instv" "$arch" \
-                        "$([ "$auto" = "1" ] && printf ',automatic')"
+                    printf '%s%s%s/%s%s%s,now %s%s%s %s %s[installed%s]%s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" \
+                        "$APM_C_REPO" "$repo" "$APM_C_RESET" \
+                        "$APM_C_VER" "$instv" "$APM_C_RESET" "$arch" \
+                        "$APM_C_OK" "$([ "$auto" = "1" ] && printf ',automatic')" "$APM_C_RESET"
                 else
-                    printf '%s/now %s %s [installed%s,local]\n' "$name" "$instv" "$arch" \
-                        "$([ "$auto" = "1" ] && printf ',automatic')"
+                    printf '%s%s%s%s/now%s %s%s%s %s %s[installed%s,local]%s\n' \
+                        "$APM_C_PKG" "$name" "$APM_C_RESET" "$APM_C_DIM" "$APM_C_RESET" \
+                        "$APM_C_VER" "$instv" "$APM_C_RESET" "$arch" \
+                        "$APM_C_OK" "$([ "$auto" = "1" ] && printf ',automatic')" "$APM_C_RESET"
                 fi
                 ;;
         esac
@@ -3536,15 +3557,8 @@ apm_cmd_search() {
     repo="$(apm_repo_dir_name)"
     installed_names="$(apm_db_list 2>/dev/null || true)"
 
-    # 只在输出到终端且未设置 NO_COLOR 时上色；管道/重定向/日志保持纯文本。
-    local c_pkg="" c_repo="" c_ver="" c_inst="" c_reset=""
-    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-        c_pkg=$'\033[1;32m'
-        c_repo=$'\033[36m'
-        c_ver=$'\033[33m'
-        c_inst=$'\033[1;32m'
-        c_reset=$'\033[0m'
-    fi
+    local c_pkg="$APM_C_PKG" c_repo="$APM_C_REPO" c_ver="$APM_C_VER" \
+        c_inst="$APM_C_OK" c_reset="$APM_C_RESET"
 
     # 一次 awk 扫描仓库索引并直接输出结果，避免“先输出完整 stanza、再解析一遍”
     if [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ]; then
@@ -3609,21 +3623,44 @@ apm_cmd_show() {
     expanded_out="$(apm_expand_pkg_patterns both "$@")" || return 1
     while IFS= read -r p; do
         [ -n "$p" ] || continue
-        local stanza
+        local stanza line key val vc
         stanza="$(apm_repo_stanza "$p")"
-        if [ -n "$stanza" ]; then
-            printf '%s\n' "$stanza"
-        elif apm_db_installed "$p"; then
-            cat "$(apm_db_pkg_dir "$p")/status"
-        else
+        if [ -z "$stanza" ] && apm_db_installed "$p"; then
+            stanza="$(cat "$(apm_db_pkg_dir "$p")/status")"
+        elif [ -z "$stanza" ]; then
             log.error "$(apm_t "未知软件包: $p" "Unknown package: $p")"
             return 1
         fi
+        while IFS= read -r line; do
+            case "$line" in
+                ' '* | '	'*)
+                    printf '%s%s%s\n' "$APM_C_DIM" "$line" "$APM_C_RESET"
+                    ;;
+                *:*)
+                    key="${line%%:*}"
+                    val="${line#"$key:"}"
+                    val="${val# }"
+                    case "$key" in
+                        Package) vc="$APM_C_PKG" ;;
+                        Version) vc="$APM_C_VER" ;;
+                        *) vc="" ;;
+                    esac
+                    printf '%s%s%s: %s%s%s\n' \
+                        "$APM_C_KEY" "$key" "$APM_C_RESET" "$vc" "$val" "$APM_C_RESET"
+                    ;;
+                *)
+                    printf '%s\n' "$line"
+                    ;;
+            esac
+        done <<< "$stanza"
         if apm_db_installed "$p"; then
-            printf 'Installed: yes（%s，%s 个文件）\n\n' \
-                "$(apm_db_version "$p")" "$(apm_db_files_count "$p")"
+            printf '%sInstalled:%s %syes%s（%s%s%s，%s 个文件）\n\n' \
+                "$APM_C_KEY" "$APM_C_RESET" "$APM_C_OK" "$APM_C_RESET" \
+                "$APM_C_VER" "$(apm_db_version "$p")" "$APM_C_RESET" \
+                "$(apm_db_files_count "$p")"
         else
-            printf 'Installed: no\n\n'
+            printf '%sInstalled:%s %sno%s\n\n' \
+                "$APM_C_KEY" "$APM_C_RESET" "$APM_C_ERR" "$APM_C_RESET"
         fi
     done <<< "$expanded_out"
 }
@@ -3637,11 +3674,15 @@ apm_cmd_policy() {
         local inst cand
         inst="$(apm_db_version "$p" 2>/dev/null || true)"
         cand="$(apm_repo_version "$p")"
-        printf '%s:\n' "$p"
-        [ -n "$inst" ] && printf '  已安装: %s\n' "$inst"
-        [ -n "$cand" ] && printf '  候选:   %s\n' "$cand"
+        printf '%s%s%s:\n' "$APM_C_PKG" "$p" "$APM_C_RESET"
+        [ -n "$inst" ] && printf '  %s%s:%s %s%s%s\n' \
+            "$APM_C_DIM" "$(apm_t "已安装" "Installed")" "$APM_C_RESET" \
+            "$APM_C_VER" "$inst" "$APM_C_RESET"
+        [ -n "$cand" ] && printf '  %s%s:%s   %s%s%s\n' \
+            "$APM_C_DIM" "$(apm_t "候选" "Candidate")" "$APM_C_RESET" \
+            "$APM_C_VER" "$cand" "$APM_C_RESET"
         if [ -z "$inst" ] && [ -z "$cand" ]; then
-            printf '  未找到\n'
+            printf '  %s%s%s\n' "$APM_C_DIM" "$(apm_t "未找到" "Not found")" "$APM_C_RESET"
         fi
     done <<< "$expanded_out"
 }
@@ -3653,10 +3694,17 @@ apm_cmd_depends() {
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         d="$(apm_repo_depends "$p")"
+        printf '%s%s%s:\n' "$APM_C_PKG" "$p" "$APM_C_RESET"
         if [ -n "$d" ]; then
-            printf '%s: %s\n' "$p" "$d"
+            printf '%s\n' "$d" | tr ',' '\n' | while IFS= read -r dep; do
+                dep="${dep#"${dep%%[![:space:]]*}"}"
+                dep="${dep%"${dep##*[![:space:]]}"}"
+                [ -n "$dep" ] || continue
+                printf '  %s\n' "$dep"
+            done
         else
-            printf '%s: 无依赖\n' "$p"
+            printf '  %s%s%s\n' "$APM_C_DIM" \
+                "$(apm_t "无依赖" "No dependencies")" "$APM_C_RESET"
         fi
     done <<< "$expanded_out"
 }
@@ -3668,11 +3716,14 @@ apm_cmd_rdepends() {
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         r="$(apm_repo_rdepends "$p")"
+        printf '%s%s%s:\n' "$APM_C_PKG" "$p" "$APM_C_RESET"
         if [ -n "$r" ]; then
-            printf '%s:\n' "$p"
-            printf '%s\n' "$r" | sed 's/^/  /'
+            printf '%s\n' "$r" | while IFS= read -r dep; do
+                printf '  %s%s%s\n' "$APM_C_PKG" "$dep" "$APM_C_RESET"
+            done
         else
-            printf '%s: 没有软件包依赖它\n' "$p"
+            printf '  %s%s%s\n' "$APM_C_DIM" \
+                "$(apm_t "没有软件包依赖它" "No packages depend on it")" "$APM_C_RESET"
         fi
     done <<< "$expanded_out"
 }
@@ -3804,7 +3855,18 @@ apm_cmd_log() {
         return 0
     fi
     tail -n "$n" -- "$f" | while IFS=$'\t' read -r ts action pkg old new; do
-        printf '%s  %-10s %-30s %s -> %s\n' "$ts" "$action" "$pkg" "$old" "$new"
+        local ac="$APM_C_KEY"
+        case "$action" in
+            install*) ac="$APM_C_OK" ;;
+            upgrade*) ac="$APM_C_WARN" ;;
+            remove* | purge* | autoremove*) ac="$APM_C_ERR" ;;
+        esac
+        printf '%s%s%s  %s%-10s%s %s%-30s%s %s%s%s -> %s%s%s\n' \
+            "$APM_C_DIM" "$ts" "$APM_C_RESET" \
+            "$ac" "$action" "$APM_C_RESET" \
+            "$APM_C_PKG" "$pkg" "$APM_C_RESET" \
+            "$APM_C_VER" "$old" "$APM_C_RESET" \
+            "$APM_C_VER" "$new" "$APM_C_RESET"
     done
 }
 
