@@ -1,35 +1,11 @@
 #!/bin/bash
 # =============================================================================
-# amber-pm-upgrade-notifier —— 每日检查 APM 软件包更新并通知桌面用户
+# amber-pm-upgrade-notifier —— 每日更新 APM 仓库索引
 #
-# 2.0.0 起使用原生包管理（apm update / apm list --upgradable），
-# 不再需要管理环境、amber-pm-debug 或 dpkg-query。
+# 只负责等待网络、清理缓存/孤儿依赖并刷新仓库索引，不发送桌面通知：
+# 桌面更新提示统一由星火商店处理。脚本名保留以兼容已有 systemd 服务。
 # 由 apm-daily-update.service 以 root 身份运行。
 # =============================================================================
-
-# 当前桌面用户（用于发通知）
-get_current_user() {
-    local user
-    user=$(who 2>/dev/null | awk 'NF { print $1; exit }')
-    if [ -z "$user" ]; then
-        user=$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3; exit}')
-    fi
-    if [ -z "$user" ] && [ -n "${SUDO_USER:-}" ]; then
-        user="$SUDO_USER"
-    fi
-    printf '%s\n' "$user"
-}
-
-notify_user() {
-    local user uid
-    user="$(get_current_user)"
-    [ -n "$user" ] || return 0
-    uid="$(id -u "$user" 2>/dev/null)" || return 0
-    if command -v notify-send >/dev/null 2>&1; then
-        sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
-            notify-send -a apm "$@" 2>/dev/null || true
-    fi
-}
 
 network_check() {
     local target="www.baidu.com" timeout=15 ret_code
@@ -78,15 +54,6 @@ main() {
         sleep 15
         retry=$((retry + 1))
     done
-
-    local upgradable count
-    upgradable="$(apm list --upgradable 2>/dev/null)"
-    count="$(printf '%s\n' "$upgradable" | grep -v '^Listing\.\.\.$' | grep -c . || true)"
-    if [ "${count:-0}" -le 0 ]; then
-        exit 0
-    fi
-
-    notify_user "APM 琥珀应用包" "有 $count 个应用可以更新啦，执行 sudo apm upgrade 即可升级"
 }
 
 main "$@"
