@@ -1,0 +1,4 @@
+#!/bin/bash
+# 容器内调用 apm 时，实际执行的是主机上的 apm；需要 root 时仍由主机 apm 决定。
+echo "[WARN] 容器内的 apm 是主机 APM 的包装（通过 host-spawn 调用），将直接操作主机而非容器环境。" >&2
+exec host-spawn apm "$@"

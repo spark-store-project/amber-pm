@@ -241,6 +241,8 @@ apm bwrap-run <包名> <命令>     # 使用 bwrap 运行
 容器到主机的命令（`xdg-open`、`sudo`、`pkexec` 等）由 base 里的
 `amber-ce-tools/bin-override/host-spawn` 脚本转发到主机 `systemd-run --user`，
 不再需要 flatpak，也没有按架构的 host-spawn 二进制。
+容器内 `bin-override/apm` 通过 `host-spawn` 调用主机 APM，并在 stderr 打印 WARN；
+它操作的是主机环境，不是容器内的包管理器。
 
 ## 5. 本地软件安装（星火商店兼容）
 

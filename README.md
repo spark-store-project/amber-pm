@@ -296,6 +296,10 @@ command directly in a base package (for example
 `apm run amber-pm-trixie /bin/bash`) uses a temporary writable layer that is
 discarded on exit.
 
+Inside a container, `apm` is a wrapper that calls the host APM through
+`host-spawn`, prints a `WARN` to stderr, and therefore operates on the host
+environment.
+
 ## NixOS build and local testing
 
 See [docs/NIXOS.md](docs/NIXOS.md) for local Nix builds, installation, the NixOS

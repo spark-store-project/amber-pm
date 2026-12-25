@@ -222,6 +222,9 @@ apm run <包名> bash -c 'ls / | head -n 5'
 
 同一软件包的多个实例共享同一个容器根文件系统（例如重复点击应用图标、或上一个实例还没退出时再次启动）：第二个实例会直接复用已有挂载，不会重复挂载或互相卸载，容器内的写入对彼此可见；最后一个实例退出时才卸载。直接对 base 包（如 `apm run amber-pm-trixie /bin/bash`）执行命令时，写入只会落在临时可写层，退出后丢弃。
 
+容器内的 `apm` 是通过 `host-spawn` 调用主机 APM 的包装，会在 stderr 打印 `WARN`；
+它操作的是主机环境，不是容器内的包管理器。
+
 ## NixOS 构建与本地测试
 
 NixOS 本地构建、安装、module 使用以及 NUR/nixpkgs 打包复用说明见 [docs/NIXOS.md](docs/NIXOS.md)。

@@ -78,6 +78,22 @@ APM_SYSTEMD_RUN_ARGS="$WORK/systemd-run.args" PATH="$WORK/fakebin:$PATH" \
     "$HOST_SPAWN" /bin/true >/dev/null 2>&1
 assert_contains "host-spawn 保留 GUI 子进程生命周期" "$(cat "$WORK/systemd-run.args")" "--property=KillMode=process"
 
+# 容器内 bin-override/apm：警告并转发参数给主机 APM（通过 host-spawn）
+APM_WRAPPER="$REPO_ROOT/src/var/lib/apm/apm/files/amber-ce-tools/bin-override/apm"
+assert_file "$APM_WRAPPER" "容器内 apm 包装脚本存在"
+cat > "$WORK/fakebin/host-spawn" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "$APM_WRAPPER_ARGS"
+EOF
+chmod +x "$WORK/fakebin/host-spawn"
+wrapper_out="$(APM_WRAPPER_ARGS="$WORK/apm-wrapper.args" PATH="$WORK/fakebin:$PATH" \
+    "$APM_WRAPPER" list --installed 2>"$WORK/apm-wrapper.err")"
+assert_eq "容器内 apm 包装透传参数给主机 APM" "apm list --installed" \
+    "$(cat "$WORK/apm-wrapper.args" 2>/dev/null)"
+assert_contains "容器内 apm 包装提示使用的是主机 APM" \
+    "$(cat "$WORK/apm-wrapper.err" 2>/dev/null)" "主机 APM"
+assert_eq "容器内 apm 包装的 WARN 不写入 stdout" "" "$wrapper_out"
+
 # ---------------------------------------------------------------------------
 # 构造 .deb（ar + tar -J，不依赖 dpkg-deb/ar 命令）
 # ---------------------------------------------------------------------------
