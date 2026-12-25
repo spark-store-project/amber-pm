@@ -59,7 +59,7 @@ Usage:
   -v, --version     展示APM版本号
 ```
 
-`apm --help-all` 可查看高级命令（reinstall、autoremove、hold、download、clean、migrate、debug、sandbox-run/bwrap-run、ssinstall/ssaudit、彩蛋等）。
+`apm --help-all` 可查看高级命令（reinstall、autoremove、hold、download、repack、clean、migrate、debug、sandbox-run/bwrap-run、ssinstall/ssaudit、彩蛋等）。
 
 ### 原生包管理（2.0.0+）
 
@@ -192,7 +192,16 @@ APM_HISTORY_MAX_LINES=10000
   `amber-pm-convert` / `amber-pm-addons-maker` 也仍然使用 base 环境里的 aptss 制作包。
 
 ### 完整命令列表
-使用 `apm --help-all` 查看完整的命令列表，包括高级命令如 `sandbox-run`、`bwrap-run`、`hold`、`unhold`、`full-upgrade`、`download`、`ssinstall`、`ssaudit`、`debug` 等。
+使用 `apm --help-all` 查看完整的命令列表，包括高级命令如 `sandbox-run`、`bwrap-run`、`hold`、`unhold`、`full-upgrade`、`download`、`repack`、`ssinstall`、`ssaudit`、`debug` 等。
+
+### 重新打包已安装的包（类似 dpkg-repack）
+
+`apm repack <包名>...` 从已安装状态重建 `.deb`，默认输出到当前目录的
+`<包名>_<版本>_<架构>.deb`，可用 `-o <文件>`（仅单个包）指定输出。
+它不依赖 `dpkg`/`fakeroot`：control 优先使用安装时保存的原始 control，
+其次从下载缓存/仓库索引补全；base 包会把解压后的 `files/ace-env`
+重新压缩成 `files/ace-env.tar.xz`。bash/zsh 补全也支持 `repack`
+与 `apm cli` 的子命令、选项和包名。
 
 ### 运行命令与参数传递
 
@@ -241,6 +250,9 @@ NixOS 本地构建、安装、module 使用以及 NUR/nixpkgs 打包复用说明
 最下层的 base 在最后，从上到下写 base
 
 ```
+
+转换出的包默认沿用原 deb 的 `Description` 字段（包括多行描述）；只有手动模式
+没有输入 deb 时才使用自动生成的兜底说明。
 
 > **转换机磁盘空间不足时**：工作目录默认在 `$HOME/apm-craft-<pid>`。可以设置
 > `APM_CONVERT_CRAFT_ROOT=/www`，让工作目录变成 `/www/apm-craft-<pid>`；脚本只会

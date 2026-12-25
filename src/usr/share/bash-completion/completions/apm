@@ -32,19 +32,87 @@ _apm_all_pkgs() {
     _apm_installed_pkgs
 }
 
+# apm cli 子命令及其选项/包名补全
+_apm_cli() { # cur cword words...
+    local cur="$1" cword="$2"
+    shift 2
+    local -a words=("$@")
+    local sub="${words[2]:-}" sub2="${words[3]:-}"
+    local cli_commands="capabilities list show search entries config help"
+
+    if [ "$cword" -le 2 ]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$cli_commands" -- "$cur") )
+        fi
+        return 0
+    fi
+
+    case "$sub" in
+        config)
+            if [ "$cword" -eq 3 ]; then
+                COMPREPLY=( $(compgen -W "show validate apply reset path" -- "$cur") )
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                case "$sub2" in
+                    show | validate)
+                        COMPREPLY=( $(compgen -W "--json -h --help" -- "$cur") )
+                        ;;
+                esac
+                return 0
+            fi
+            if [ "$cword" -eq 4 ]; then
+                COMPREPLY=( $(compgen -W "$(_apm_installed_pkgs)" -- "$cur") )
+            elif [ "$sub2" = "apply" ] && [ "$cword" -eq 5 ]; then
+                _filedir
+            fi
+            ;;
+        list)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--installed --upgradable --manual-installed --all --all-versions --json -a -h --help" -- "$cur") )
+            fi
+            ;;
+        show | entries | search)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json -h --help" -- "$cur") )
+            else
+                case "$sub" in
+                    entries)
+                        COMPREPLY=( $(compgen -W "$(_apm_installed_pkgs)" -- "$cur") )
+                        ;;
+                    show)
+                        COMPREPLY=( $(compgen -W "$(_apm_all_pkgs)" -- "$cur") )
+                        ;;
+                esac
+            fi
+            ;;
+    esac
+    return 0
+}
+
 _apm()
 {
     local cur prev words cword
     _init_completion || return
 
-    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends check log history download clean migrate debug launch run sandbox-run bwrap-run ssinstall ssaudit amber xmp360 bronya snowflake help"
+    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends check log history download repack clean migrate debug launch run sandbox-run bwrap-run ssinstall ssaudit cli amber xmp360 bronya snowflake help"
 
     if [ "$cword" -eq 0 ] || [ "$cword" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "-h --help --help-all --help-cli -v --version" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        fi
         return 0
     fi
 
     local cmd="${words[1]}"
+    if [ "$cmd" = "cli" ]; then
+        _apm_cli "$cur" "$cword" "${words[@]}"
+        return 0
+    fi
 
     # 选项补全
     if [[ "$cur" == -* ]]; then
@@ -63,6 +131,9 @@ _apm()
                 ;;
             migrate)
                 COMPREPLY=( $(compgen -W "--dry-run" -- "$cur") )
+                ;;
+            repack)
+                COMPREPLY=( $(compgen -W "-o --output" -- "$cur") )
                 ;;
         esac
         return 0
@@ -86,6 +157,13 @@ _apm()
         ssinstall | ssaudit)
             # 只接受本地 deb（不接受在线包名）
             _filedir deb
+            ;;
+        repack)
+            if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then
+                _filedir
+            else
+                COMPREPLY=( $(compgen -W "$(_apm_installed_pkgs)" -- "$cur") )
+            fi
             ;;
         launch)
             if [ "$cword" -eq 2 ]; then

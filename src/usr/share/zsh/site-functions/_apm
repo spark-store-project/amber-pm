@@ -56,6 +56,7 @@ commands=(
     'log:查看包操作历史'
     'history:查看包操作历史'
     'download:下载软件包到当前目录'
+    'repack:把已安装的包重新打包为 .deb（类似 dpkg-repack）'
     'clean:清理下载缓存'
     'migrate:从旧版管理环境迁移'
     'debug:打印主机与 APM 调试信息'
@@ -65,6 +66,7 @@ commands=(
     'bwrap-run:使用 bwrap 运行'
     'ssinstall:本地安装星火包（校验失败拒绝）'
     'ssaudit:本地安装本地包（校验失败也继续）'
+    'cli:给 GUI/脚本使用的机器接口'
     'amber:彩蛋功能'
     'xmp360:彩蛋功能'
     'bronya:彩蛋功能'
@@ -73,12 +75,92 @@ commands=(
 )
 
 if (( CURRENT == 2 )); then
-    _describe 'command' commands
+    if [[ ${words[CURRENT]} == -* ]]; then
+        compadd -- -h --help --help-all --help-cli -v --version
+    else
+        _describe 'command' commands
+    fi
     return
 fi
 
 local cmd=${words[1]} cur=${words[CURRENT]}
+local prev=${words[CURRENT-1]}
 local -a pkgs
+
+if [[ $cmd == cli ]]; then
+    local sub=${words[2]:-} sub2=${words[3]:-}
+    local -a cli_commands config_commands
+    cli_commands=(
+        'capabilities:接口能力与命令列表'
+        'list:列出软件包'
+        'show:展示软件包信息'
+        'search:搜索软件包'
+        'entries:展示入口文件'
+        'config:运行时配置'
+        'help:显示接口帮助'
+    )
+    config_commands=(
+        'show:查看配置'
+        'validate:校验配置'
+        'apply:应用配置'
+        'reset:重置配置'
+        'path:显示配置路径'
+    )
+
+    if (( CURRENT == 3 )); then
+        if [[ ${words[CURRENT]} == -* ]]; then
+            compadd -- -h --help
+        else
+            _describe 'cli command' cli_commands
+        fi
+        return
+    fi
+
+    case $sub in
+        config)
+            if (( CURRENT == 4 )); then
+                _describe 'config command' config_commands
+                return
+            fi
+            if [[ $cur == -* ]]; then
+                case $sub2 in
+                    show | validate)
+                        compadd -- --json -h --help
+                        ;;
+                esac
+                return
+            fi
+            if (( CURRENT == 5 )); then
+                pkgs=("${(@f)$(_apm_installed_pkgs)}")
+                (( ${#pkgs} )) && _describe 'installed package' pkgs
+            elif [[ $sub2 == apply ]] && (( CURRENT == 6 )); then
+                _files
+            fi
+            ;;
+        list)
+            if [[ $cur == -* ]]; then
+                compadd -- --installed --upgradable --manual-installed --all --all-versions --json -a -h --help
+            fi
+            ;;
+        show | entries | search)
+            if [[ $cur == -* ]]; then
+                compadd -- --json -h --help
+            else
+                case $sub in
+                    entries)
+                        pkgs=("${(@f)$(_apm_installed_pkgs)}")
+                        (( ${#pkgs} )) && _describe 'installed package' pkgs
+                        ;;
+                    show)
+                        pkgs=("${(@f)$(_apm_all_pkgs)}")
+                        (( ${#pkgs} )) && _describe 'package' pkgs
+                        ;;
+                esac
+            fi
+            ;;
+    esac
+    return
+fi
 
 # 选项补全
 if [[ $cur == -* ]]; then
@@ -98,6 +180,9 @@ if [[ $cur == -* ]]; then
         migrate)
             compadd -- --dry-run
             ;;
+        repack)
+            compadd -- -o --output
+            ;;
     esac
     return
 fi
@@ -115,6 +200,14 @@ case $cmd in
     ssinstall | ssaudit)
         # 只接受本地 deb（不接受在线包名）
         _files -g '*.deb'
+        ;;
+    repack)
+        if [[ $prev == -o || $prev == --output ]]; then
+            _files
+        else
+            pkgs=("${(@f)$(_apm_installed_pkgs)}")
+            (( ${#pkgs} )) && _describe 'installed package' pkgs
+        fi
         ;;
     show | policy | depends | rdepends | check | log | history | download)
         pkgs=("${(@f)$(_apm_all_pkgs)}")

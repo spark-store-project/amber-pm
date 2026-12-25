@@ -175,6 +175,24 @@ apm_db_files() { # 包名
     [ -f "$f" ] && cat "$f"
 }
 
+# 保存原始 deb 的 control（完整保留 Maintainer/Description/Section 等字段），
+# 供 apm repack 重建控制信息使用。安装失败由安装事务回滚旧文件/删除新文件。
+apm_db_write_control() { # 包名 deb路径
+    local pkg="$1" deb="$2" dir tmp
+    dir="$(apm_db_pkg_dir "$pkg")"
+    mkdir -p "$dir" || return 1
+    tmp="$dir/.control.tmp"
+    if ! apm_deb_control "$deb" > "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 0644 -- "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$dir/control" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+}
+
 apm_db_files_count() {
     local f n
     f="$(apm_db_pkg_dir "$1")/files.list"

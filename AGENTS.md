@@ -58,6 +58,7 @@ apm list [--installed|--upgradable|--manual-installed|--all-versions]
 apm search <关键词>
 apm show / policy / depends / rdepends <包>
 apm download <包>
+apm repack <包>...               # 从已安装状态重建 .deb（类似 dpkg-repack）
 sudo apm hold / unhold <包>
 apm clean
 ```
@@ -71,6 +72,7 @@ apm clean
 /var/lib/apm/<包名>/entries/user-templates/  用户模板；安装后复制到各用户 XDG 模板目录
 /var/lib/apm/apm-conf/db/<包名>/status  安装状态（版本/依赖/Auto/Held/来源/SHA256）
 /var/lib/apm/apm-conf/db/<包名>/files.list 安装的文件清单（绝对路径，一行一个）
+/var/lib/apm/apm-conf/db/<包名>/control 安装时保存的原始 control（供 repack 使用）
 /var/lib/apm/apm-conf/lists/            仓库索引、aptss 服务配置缓存
 /var/lib/apm/apm-conf/cache/            下载的 deb 缓存
 /var/lib/apm/apm-conf/history.log        包操作历史（时间、动作、包名、旧/新版本）
@@ -115,6 +117,12 @@ apm clean
   的版本看列表）。
 - 包默认只能写自己的目录；addons 包写 `<base>/info_layer_addons.d/` 的登记文件是允许的。
 - 越界路径默认拒绝安装，确认可信后用 `--force-outside-paths`。
+- `apm repack <包>...` 从已安装状态重建 .deb（不依赖 dpkg/fakeroot），默认输出
+  `<包名>_<版本>_<架构>.deb`，`-o/--output <文件>` 只支持单个包；base 包会把
+  解压后的 `files/ace-env` 重新压成 `files/ace-env.tar.xz`。控制信息优先用
+  安装时保存的 `db/<包>/control`，其次用缓存里的原始 deb 或仓库索引，最后
+  从 status 字段补全（缺 Maintainer/Description 时用默认值）。安装事务失败时
+  旧的 control 快照会和其他数据库文件一起恢复/删除。
 - 数据库/索引/缓存在 `apm-conf` 下，和软件包目录分开；早期 2.0.x 的旧布局
   （`db`/`lists`/`cache` 直接在 `/var/lib/apm` 下）会在安装/升级时自动迁移。
 - 关系字段：支持 `Depends`、`Pre-Depends`（含版本约束和 `|` 替代）、`Provides`
@@ -197,6 +205,8 @@ APM_HISTORY_MAX_LINES=10000
 
 把普通 deb 转换成 APM 包。构建在 base 环境的融合挂载中进行（需要 base 环境里
 的 aptss 解析依赖），**构建机需要宿主提供 `dpkg`/`fakeroot`**（用于生成 deb）。
+新包的 `Description` 默认沿用原 deb 的 Description（含多行续行），只有手动模式
+没有输入 deb 时才用自动生成的兜底说明。
 
 ```bash
 amber-pm-convert --base amber-pm-trixie /path/to/package.deb
@@ -331,7 +341,8 @@ apm policy <包>                      # 已安装/候选版本
   `apm-lib.sh`（基础）、`apm-repo.sh`（仓库/aptss 兼容）、`apm-deb.sh`（deb 解析与
   路径安全）、`apm-db.sh`（数据库）、`apm-runtime.sh`（用户运行时配置/runtime plan）、
   `apm-cli.sh`（隐藏的 `apm cli` 接口）、`apm-install.sh`（安装/卸载/升级）、
-  `apm-ss.sh`（ssinstall/ssaudit）、`apm-migrate.sh`（旧版迁移）。
+  `apm-ss.sh`（ssinstall/ssaudit）、`apm-migrate.sh`（旧版迁移）、
+  `apm-repack.sh`（`apm repack`，从已安装状态重建 deb）。
 - 回归测试：`tests/run-quoting-test.sh`（运行/参数/overlay）、
   `tests/native-pkg-test.sh`（原生包管理，本地假仓库，无需 root）、
   `tests/cli-config-test.sh`（`apm cli config` 用户配置接口）与

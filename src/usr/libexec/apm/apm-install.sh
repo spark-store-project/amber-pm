@@ -1768,6 +1768,7 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     if apm_db_installed "$pkg"; then
         if [ -f "$dbdir/status" ]; then _apm_txn_backup_path "$dbdir/status" || return 1; fi
         if [ -f "$dbdir/files.list" ]; then _apm_txn_backup_path "$dbdir/files.list" || return 1; fi
+        if [ -f "$dbdir/control" ]; then _apm_txn_backup_path "$dbdir/control" || return 1; fi
     elif [ -e "$dbdir" ]; then
         _apm_txn_backup_path "$dbdir" || return 1
     fi
@@ -1779,9 +1780,16 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     if [ ! -e "$dbdir/files.list" ]; then
         _apm_txn_note_created "$_APM_TXN_DIR/created" "$dbdir/files.list"
     fi
+    if [ ! -e "$dbdir/control" ]; then
+        _apm_txn_note_created "$_APM_TXN_DIR/created" "$dbdir/control"
+    fi
     sha="$(sha256sum "$deb" | cut -d' ' -f1)"
     apm_db_write_files "$pkg" "$listfile" || {
         log.error "$(apm_t "$pkg: 写入文件清单失败" "$pkg: failed to write the file list")"
+        return 1
+    }
+    apm_db_write_control "$pkg" "$deb" || {
+        log.error "$(apm_t "$pkg: 写入 control 记录失败" "$pkg: failed to write the control record")"
         return 1
     }
     apm_db_write_status "$pkg" "$version" "$arch" "$depends" "$isize" \

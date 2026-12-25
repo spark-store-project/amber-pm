@@ -11,7 +11,7 @@ APM_RUN_EXEC="${APM_RUN_EXEC:-/var/lib/apm/apm/files/ace-run}"
 # ---------------------------------------------------------------------------
 _apm_self="$(readlink -f -- "${BASH_SOURCE[0]}")"
 _apm_lib_dir="$(dirname -- "$_apm_self")"
-for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-runtime.sh apm-cli.sh apm-install.sh apm-ss.sh apm-migrate.sh; do
+for _apm_lib in apm-lib.sh apm-repo.sh apm-deb.sh apm-db.sh apm-runtime.sh apm-cli.sh apm-install.sh apm-ss.sh apm-migrate.sh apm-repack.sh; do
     if [ ! -r "$_apm_lib_dir/$_apm_lib" ]; then
         echo "apm: 缺少 $_apm_lib（APM 安装可能不完整）" >&2
         exit 1
@@ -113,6 +113,7 @@ Usage:
   check                  检查已安装包的依赖、冲突与推荐包状态
   log / history [条数]   查看包操作历史
   download <包>...       下载软件包到当前目录
+  repack <包>...         把已安装的包重新打包为 .deb（类似 dpkg-repack）
   clean                  清理下载缓存
   migrate                从旧版管理环境迁移到原生包管理
   debug                  打印主机与 APM 调试信息
@@ -125,6 +126,9 @@ Usage:
     --force-outside-paths  允许包写入自身目录之外（高风险，默认拒绝）
     --no-install-recommends / --install-recommends
                            是否自动安装 Recommends（默认安装）
+
+  repack 选项:
+    -o, --output <文件>    指定输出文件（一次只能重打包一个包）
 
   amber / xmp360 / bronya / snowflake  彩蛋功能
 
@@ -145,6 +149,10 @@ Usage:
     -y 可跳过确认
   * 包默认只能写自己的目录；写入别处会被拒绝，确认可信可用
     --force-outside-paths 强制安装
+  * repack 从已安装状态重建 .deb，默认输出到当前目录的
+    <包名>_<版本>_<架构>.deb；不依赖 dpkg/fakeroot。控制信息优先使用安装时
+    保存的原始 control，其次用下载缓存/仓库索引补全；base 包会把解压后的
+    files/ace-env 重新压缩成 files/ace-env.tar.xz
   * 版本锁定（hold）后，apm upgrade 会跳过该包
   * 旧版（1.3.x）用户请先执行 sudo apm migrate 迁移已安装的包
 
@@ -181,6 +189,7 @@ Advanced commands:
   check                     Check installed dependencies, conflicts and recommends
   log / history [N]         Show package operation history
   download <pkg>...         Download packages to the current directory
+  repack <pkg>...           Rebuild .deb files from installed packages (like dpkg-repack)
   clean                     Clean download cache
   migrate                   Migrate from the legacy management environment
   debug                     Print host and APM diagnostic information
@@ -193,6 +202,9 @@ Advanced commands:
     --force-outside-paths   Allow writing outside the package directory (risky; refused by default)
     --no-install-recommends / --install-recommends
                            Install Recommends automatically (default: yes)
+
+  repack options:
+    -o, --output <file>    Write to <file> (single package only)
 
   amber / xmp360 / bronya / snowflake   Easter eggs
 
@@ -215,6 +227,11 @@ Notes:
     for y/n confirmation; use -y to skip the prompt
   * Packages may only write their own directory by default; writing elsewhere
     is refused unless --force-outside-paths is given
+  * repack rebuilds .deb files from the installed state, writing
+    ./<package>_<version>_<arch>.deb by default; it does not need dpkg/fakeroot.
+    Control metadata prefers the original control saved at install time, then
+    the download cache/repository index; base packages re-compress
+    files/ace-env back into files/ace-env.tar.xz
   * Held packages are skipped by apm upgrade
   * Users upgrading from 1.3.x should run: sudo apm migrate
 
@@ -858,6 +875,11 @@ case "$1" in
     clean)
         shift
         apm_cmd_clean "$@"
+        exit $?
+        ;;
+    repack)
+        shift
+        apm_cmd_repack "$@"
         exit $?
         ;;
     changelog)

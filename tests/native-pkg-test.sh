@@ -890,6 +890,32 @@ assert_eq "convert 仍为 Exec 添加 apm run 前缀" \
     "apm run linuxqq /opt/QQ/qq %U" \
     "$(sed -n 's/^Exec=//p' "$CONVWORK/extract/usr/share/applications/qq.desktop" | head -n 1)"
 
+# converter 的 Description 默认沿用原 deb 的字段（包括多行续行），
+# 只有手动模式没有原 deb 时才用自动生成的说明兜底。
+desc_fns="$WORK/convert-description-fns.sh"
+awk '/^control_description_lines\(\)/{p=1} p{print; if ($0 == "}") exit}' \
+    "$REPO_ROOT/src/usr/bin/amber-pm-convert" > "$desc_fns"
+desc_expected=$'Description: Original summary\n Detailed second line\n Detailed third line'
+desc_out="$(
+    . "$desc_fns"
+    ORIG_DESCRIPTION=$'Original summary\n Detailed second line\n Detailed third line'
+    ORIG_PKGNAME=linuxqq
+    BASENAMES_ORIG=(amber-pm-trixie)
+    control_description_lines
+)"
+assert_eq "convert 默认保留原 deb 的 Description" "$desc_expected" "$desc_out"
+desc_fallback="$(
+    . "$desc_fns"
+    ORIG_DESCRIPTION=""
+    ORIG_PKGNAME=linuxqq
+    BASENAMES_ORIG=(amber-pm-trixie)
+    control_description_lines
+)"
+assert_contains "convert 无原 deb 时保留兜底 Description" "$desc_fallback" \
+    "APM converted package from linuxqq"
+assert_contains "convert 兜底 Description 仍列出 base" "$desc_fallback" \
+    "Based on: amber-pm-trixie"
+
 # entries/bin：转换器生成的主机命令包装脚本
 hostbin_fns="$WORK/hostbin-fns.sh"
 {
@@ -1020,12 +1046,16 @@ assert_contains "默认帮助提示 --help-all" "$help_out" "--help-all"
 assert_not_contains "默认帮助不展开 ssinstall" "$help_out" "ssinstall"
 assert_not_contains "默认帮助不展开 ssaudit" "$help_out" "ssaudit"
 assert_not_contains "默认帮助不展开 autoremove" "$help_out" "autoremove"
+assert_not_contains "默认帮助不展开 repack" "$help_out" "repack"
 assert_not_contains "默认帮助不展开彩蛋" "$help_out" "彩蛋"
 all_help="$(run_apm --help-all)"
 assert_contains "--help-all 包含 reinstall" "$all_help" "reinstall"
 assert_contains "--help-all 包含 autoremove" "$all_help" "autoremove"
 assert_contains "--help-all 包含 ssinstall" "$all_help" "ssinstall"
 assert_contains "--help-all 包含 ssaudit" "$all_help" "ssaudit"
+assert_contains "--help-all 包含 repack" "$all_help" "repack"
+assert_contains "--help-all 包含 repack 功能说明" "$all_help" "dpkg-repack"
+assert_contains "--help-all 说明 repack 默认输出文件名" "$all_help" "<包名>_<版本>_<架构>.deb"
 assert_contains "--help-all 包含彩蛋" "$all_help" "彩蛋"
 assert_contains "--help-all 列出 snowflake 彩蛋" "$all_help" "snowflake"
 snowflake_out="$(run_apm snowflake)"
@@ -1114,6 +1144,8 @@ assert_contains "升级失败时提示回滚" "$out" "正在回滚已写入的�
 assert_contains "升级失败时报告已回滚" "$out" "安装失败，已回滚到安装前的状态"
 assert_eq "升级失败后数据库版本仍是 1.0" "1.0" \
     "$(awk '$1=="Version:"{print $2; exit}' "$(state)/apm-conf/db/fake-blocked/status")"
+assert_contains "升级失败后 control 快照恢复为旧版本" \
+    "$(cat "$(state)/apm-conf/db/fake-blocked/control" 2>/dev/null)" "Version: 1.0"
 assert_eq "升级失败后文件内容恢复为 1.0" "1.0" \
     "$(cat "$(state)/fake-blocked/files/core/opt/fb/version.txt" 2>/dev/null)"
 assert_file "$(state)/fake-blocked/files/core/opt/fb/only-in-1.0" \
@@ -1655,6 +1687,113 @@ arch_norm="$(
     bash -c '. "$1/src/usr/libexec/apm/apm-lib.sh"; printf "%s" "$APM_ARCH"' _ "$REPO_ROOT"
 )"
 assert_eq "loongarch64 归一化为 loong64" "loong64" "$arch_norm"
+
+# ===========================================================================
+# 25. apm repack：从已安装状态重建 .deb（类似 dpkg-repack）
+# ===========================================================================
+repack_field() { # deb 字段
+    bash -c '. "$1/src/usr/libexec/apm/apm-deb.sh"; apm_deb_control_field "$2" "$3"' \
+        _ "$REPO_ROOT" "$1" "$2"
+}
+repack_entries() { # deb
+    bash -c '. "$1/src/usr/libexec/apm/apm-deb.sh"; apm_deb_data_entries "$2"' \
+        _ "$REPO_ROOT" "$1"
+}
+repack_extract() { # deb 目标目录
+    bash -c '
+        . "$1/src/usr/libexec/apm/apm-deb.sh"
+        _apm_deb_member_stream "$2" data.tar | tar -xf - -C "$3" --no-same-owner
+    ' _ "$REPO_ROOT" "$1" "$2"
+}
+
+# 本地包（不在仓库索引里）：control 的 Maintainer/Description/Section 只能来自
+# 安装时保存的 control 快照，顺便验证 Provides/Conflicts 等关系字段。
+repack_src="$(pkg_data repack-local)"
+mkdir -p "$repack_src/var/lib/apm/repack-local/files/core/opt/repack"
+printf 'repack-local\n' > "$repack_src/var/lib/apm/repack-local/info"
+printf 'repack payload\n' > "$repack_src/var/lib/apm/repack-local/files/core/opt/repack/hello.txt"
+ln -s hello.txt "$repack_src/var/lib/apm/repack-local/files/core/opt/repack/link.txt"
+chmod 0750 "$repack_src/var/lib/apm/repack-local"
+make_deb "$WORK/debs/repack-local_1.0_all.deb" repack-local 1.0 "" "$repack_src" \
+    $'Section: utils\nProvides: repack-virtual\nConflicts: repack-conflict' all
+run_apm install -y "$WORK/debs/repack-local_1.0_all.deb" >/dev/null
+assert_file "$(state)/apm-conf/db/repack-local/control" "安装时保存原始 control 快照"
+
+repack_dir="$WORK/repack-out"
+mkdir -p "$repack_dir"
+out="$(cd "$repack_dir" && run_apm repack repack-local)"
+repack_deb="$repack_dir/repack-local_1.0_all.deb"
+assert_file "$repack_deb" "repack 默认输出到当前目录 <包名>_<版本>_<架构>.deb"
+assert_contains "repack 输出提示" "$out" "已重新打包 repack-local"
+
+assert_eq "repack 保留包名" "repack-local" "$(repack_field "$repack_deb" Package)"
+assert_eq "repack 保留版本" "1.0" "$(repack_field "$repack_deb" Version)"
+assert_eq "repack 保留架构" "all" "$(repack_field "$repack_deb" Architecture)"
+assert_eq "repack 保留 Maintainer" "APM Test <test@example.com>" "$(repack_field "$repack_deb" Maintainer)"
+assert_eq "repack 保留 Description" "test package repack-local" "$(repack_field "$repack_deb" Description)"
+assert_eq "repack 保留 Section" "utils" "$(repack_field "$repack_deb" Section)"
+assert_eq "repack 保留 Provides" "repack-virtual" "$(repack_field "$repack_deb" Provides)"
+assert_eq "repack 保留 Conflicts" "repack-conflict" "$(repack_field "$repack_deb" Conflicts)"
+repack_isize="$(repack_field "$repack_deb" Installed-Size)"
+case "$repack_isize" in
+    '' | *[!0-9]*) fail "repack 的 Installed-Size 不是数字: $repack_isize" ;;
+    *) pass ;;
+esac
+
+repack_list="$(repack_entries "$repack_deb")"
+assert_contains "repack 数据包含包内文件" "$repack_list" "var/lib/apm/repack-local/files/core/opt/repack/hello.txt"
+assert_contains "repack 数据包含软链接" "$repack_list" "var/lib/apm/repack-local/files/core/opt/repack/link.txt"
+mkdir -p "$repack_dir/extract"
+repack_extract "$repack_deb" "$repack_dir/extract"
+assert_eq "repack 保留文件内容" "repack payload" \
+    "$(cat "$repack_dir/extract/var/lib/apm/repack-local/files/core/opt/repack/hello.txt")"
+assert_eq "repack 保留软链接目标" "hello.txt" \
+    "$(readlink "$repack_dir/extract/var/lib/apm/repack-local/files/core/opt/repack/link.txt")"
+assert_eq "repack 保留包目录权限" "750" \
+    "$(stat -c %a "$repack_dir/extract/var/lib/apm/repack-local")"
+
+# 重新打包出来的 deb 必须能再次安装
+run_apm remove -y repack-local >/dev/null
+run_apm install -y "$repack_deb" >/dev/null
+assert_file "$(state)/repack-local/files/core/opt/repack/hello.txt" "repack 生成的 deb 可以通过 apm install 重新安装"
+assert_eq "重新安装后的文件内容一致" "repack payload" \
+    "$(cat "$(state)/repack-local/files/core/opt/repack/hello.txt")"
+
+out="$(run_apm repack repack-local -o "$repack_dir/custom.deb")"
+assert_file "$repack_dir/custom.deb" "repack -o 可以指定输出文件"
+
+run_apm install -y fake-base >/dev/null 2>&1 || true
+out="$(run_apm repack fake-base repack-local -o "$repack_dir/multi.deb" 2>&1 || true)"
+assert_contains "repack 多个包不能使用 -o" "$out" "只能和单个软件包一起使用"
+assert_no_file "$repack_dir/multi.deb" "repack 参数错误时不产生输出文件"
+if run_apm repack no-such-repack-pkg >/dev/null 2>&1; then
+    fail "repack 未安装的包应当失败"
+else
+    pass
+fi
+
+# base 包：解压后的 files/ace-env 必须重新压成 files/ace-env.tar.xz
+base_deb="$repack_dir/fake-base.deb"
+out="$(run_apm repack fake-base -o "$base_deb")"
+assert_file "$base_deb" "repack 支持 base 包"
+base_list="$(repack_entries "$base_deb")"
+assert_contains "base repack 重新生成 ace-env.tar.xz" "$base_list" "var/lib/apm/fake-base/files/ace-env.tar.xz"
+assert_not_contains "base repack 不再把解压后的 rootfs 直接放进 deb" "$base_list" "var/lib/apm/fake-base/files/ace-env/etc/os-release"
+mkdir -p "$repack_dir/base-extract"
+repack_extract "$base_deb" "$repack_dir/base-extract"
+tar -xJf "$repack_dir/base-extract/var/lib/apm/fake-base/files/ace-env.tar.xz" \
+    -C "$repack_dir/base-extract/var/lib/apm/fake-base/files"
+assert_eq "base repack 的 rootfs 内容一致" "fake-rootfs" \
+    "$(cat "$repack_dir/base-extract/var/lib/apm/fake-base/files/ace-env/etc/os-release")"
+
+# 包目录之外的文件（addons 登记）也要跟着包一起重新打包
+run_apm install -y fake-addon >/dev/null
+addon_deb="$repack_dir/fake-addon.deb"
+out="$(run_apm repack fake-addon -o "$addon_deb")"
+addon_list="$(repack_entries "$addon_deb")"
+assert_contains "repack 包含包内文件" "$addon_list" "var/lib/apm/fake-addon/files/core/usr/bin/addon-tool"
+assert_contains "repack 包含包目录外的 addons 登记文件" "$addon_list" "var/lib/apm/fake-base/info_layer_addons.d/50-fake-addon"
+run_apm remove -y fake-addon >/dev/null
 
 printf '\n通过 %d 项，失败 %d 项\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

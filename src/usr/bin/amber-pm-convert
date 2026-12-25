@@ -373,6 +373,9 @@ if [ -n "$DEB_PATH" ]; then
     ORIG_PKGNAME=$(dpkg -f "$DEB_PATH" Package 2>/dev/null || echo "")
     ORIG_VERSION=$(dpkg -f "$DEB_PATH" Version 2>/dev/null || echo "")
     ORIG_ARCH=$(dpkg -f "$DEB_PATH" Architecture 2>/dev/null || echo "")
+    # 保留原 deb 的 Description（包括多行续行）；自动转换的说明只在
+    # 手动模式没有原 deb 可用时兜底，避免覆盖发行商写的描述。
+    ORIG_DESCRIPTION=$(dpkg -f "$DEB_PATH" Description 2>/dev/null || echo "")
 
     log.info "原包名: ${ORIG_PKGNAME:-未知}"
     log.info "原版本: ${ORIG_VERSION:-未知}"
@@ -380,6 +383,7 @@ if [ -n "$DEB_PATH" ]; then
 else
     ORIG_PKGNAME=""
     ORIG_VERSION=""
+    ORIG_DESCRIPTION=""
     ORIG_ARCH="$(dpkg --print-architecture 2>/dev/null || echo "unknown")"
 fi
 
@@ -1170,18 +1174,28 @@ if [ "$NO_HOST_BINS" != 1 ]; then
 fi
 create_host_bins || exit 1
 
+control_description_lines() {
+    if [ -n "${ORIG_DESCRIPTION:-}" ]; then
+        printf 'Description: %s\n' "$ORIG_DESCRIPTION"
+    else
+        printf 'Description: APM converted package from %s\n' "${ORIG_PKGNAME:-original}"
+        printf '  This package was automatically converted from the original deb package.\n'
+        printf '  Based on: %s\n' "${BASENAMES_ORIG[*]}"
+    fi
+}
+
 # 创建 control 文件
-cat > "${PKG_BUILD_DIR}/DEBIAN/control" << EOF
+{
+cat << EOF
 Package: $NEW_PKGNAME
 Version: $NEW_VERSION
 Architecture: $ORIG_ARCH
 Maintainer: APM Converter <shenmo@spark-app.store>
 Depends: $DEPENDS_STR
 Installed-Size: $(calculate_directory_size "$PKG_BUILD_DIR")
-Description: APM converted package from ${ORIG_PKGNAME:-original}
-  This package was automatically converted from the original deb package.
-  Based on: ${BASENAMES_ORIG[*]}
 EOF
+control_description_lines
+} > "${PKG_BUILD_DIR}/DEBIAN/control"
 
 # 9. 打包并生成输出文件名
 OUTPUT_DEB="${NEW_PKGNAME}_${NEW_VERSION}_${ORIG_ARCH}.deb"

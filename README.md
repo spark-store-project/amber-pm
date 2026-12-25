@@ -72,7 +72,7 @@ Commands:
   -v, --version     Show APM version
 ```
 
-Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, clean, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs).
+Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, repack, clean, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs).
 
 ### Native package management (2.0.0+)
 
@@ -254,7 +254,18 @@ APM_HISTORY_MAX_LINES=10000
 
 Run `apm --help-all` for the complete command list, including advanced commands
 such as `sandbox-run`, `bwrap-run`, `hold`, `unhold`, `full-upgrade`,
-`download`, `ssinstall`, `ssaudit`, and `debug`.
+`download`, `repack`, `ssinstall`, `ssaudit`, and `debug`.
+
+### Repacking installed packages (like dpkg-repack)
+
+`apm repack <package>...` rebuilds `.deb` files from installed packages. By
+default each package is written to `./<package>_<version>_<arch>.deb`; use
+`-o <file>` (single package only) to choose the output. It does not need
+`dpkg` or `fakeroot`: control metadata prefers the original control saved at
+install time and otherwise falls back to the download cache/repository index.
+Base packages re-compress the extracted `files/ace-env` back into
+`files/ace-env.tar.xz`. bash/zsh completion also covers `repack` and the
+`apm cli` subcommands, options, and package names.
 
 ### Running commands and passing arguments
 
@@ -313,6 +324,10 @@ Examples:
 
 Write base environments from top to bottom; the lowest base goes last.
 ```
+
+The converted package keeps the original deb's `Description` field (including
+multi-line descriptions). Only manual mode without an input deb uses the
+generated fallback description.
 
 > **Low disk space on the conversion machine:** the work directory defaults to
 > `$HOME/apm-craft-<pid>`. Set `APM_CONVERT_CRAFT_ROOT=/www` to use
