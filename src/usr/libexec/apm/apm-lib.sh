@@ -25,7 +25,8 @@ APM_ROOT="${APM_ROOT%/}"
 # 优先级：环境变量 > 配置文件 > 内置默认值。
 APM_CONFIG_FILE="${APM_CONFIG_FILE:-${APM_ROOT}/etc/apm/apm.conf}"
 _APM_CFG_KEYS=(APM_REPO_MAX_AGE APM_NO_AUTO_UPDATE APM_CACHE_MAX_MB \
-    APM_DISK_MARGIN_MB APM_DISK_CHECK APM_LOCK_TIMEOUT APM_HISTORY_MAX_LINES)
+    APM_DISK_MARGIN_MB APM_DISK_CHECK APM_LOCK_TIMEOUT APM_HISTORY_MAX_LINES \
+    APM_LIFECYCLE)
 declare -A _APM_CFG_ENV_SET=()
 for _apm_cfg_key in "${_APM_CFG_KEYS[@]}"; do
     [ -n "${!_apm_cfg_key+x}" ] && _APM_CFG_ENV_SET["$_apm_cfg_key"]=1

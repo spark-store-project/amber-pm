@@ -3,6 +3,8 @@
 # Usage: bash nix/tests/deployed.sh [installed-base] [package-output]
 # All writable package state and initialization payloads are private fixtures.
 set -Eeuo pipefail
+# This test uses a private runtime directory and must not create real scopes.
+export APM_LIFECYCLE=0
 base=${1:-amber-pm-trixie}
 package=${2:-$(dirname "$(dirname "$(readlink -f "$(command -v apm)")")")}
 base_root="/var/lib/apm/$base/files/ace-env"

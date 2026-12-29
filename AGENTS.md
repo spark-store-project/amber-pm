@@ -31,7 +31,30 @@ apm run <包名> bash -c 'ls / | head'
 apm launch <包名> [arg...]
 ```
 
-### 1.3 apm debug
+### 1.3 运行实例管理（apm ps / stop / kill）
+
+在 systemd 用户实例可用时，`apm run` 把应用进程放进一个 transient scope
+（`apm-<8位ID>.scope`），只包住应用进程，APM 自己的 overlay supervisor 留在
+scope 外；实例元数据写到 `$XDG_RUNTIME_DIR/apm/instances/<ID>.meta`。
+
+```bash
+apm ps                                  # ID / 包名 / 状态 / PID / 进程数 / 启动时间
+apm stop <实例ID|包名|scope>            # systemctl --user stop（15 秒后 SIGKILL）
+apm kill [-s 信号] <实例ID|包名|scope>  # 默认 SIGTERM；-9=SIGKILL
+```
+
+- 目标按元数据解析；包名会匹配该包的全部运行实例。实例 ID 也作为
+  `APM_INSTANCE_ID` 注入应用环境。
+- 这些命令操作当前用户的 systemd 用户实例，直接以启动应用的用户运行
+  （不要用 `sudo`）。
+- `systemd-run --user --scope` 在主进程退出后可能仍有后台子进程占用 scope；
+  `apm run` 会等待 scope 为空再卸载 overlay。
+- 没有可用的 systemd 用户实例时，**不提供** `ps`/`stop`/`kill`，不做 `/proc`
+  降级；`apm run` 继续直接启动应用，但不记录实例。帮助中的这三条命令也会隐藏。
+- `APM_LIFECYCLE=0` 可以显式关闭这套生命周期管理（也可写进
+  `/etc/apm/apm.conf`）。测试脚本用这个开关避免创建真实 scope。
+
+### 1.4 apm debug
 
 只打印调试信息（主机信息 + APM 自身信息：仓库地址、索引、已安装包、base 环境、
 overlay 挂载、下载参数、工具依赖等）。不再进入交互环境；需要 shell 用
@@ -52,6 +75,7 @@ sudo apm remove <包>...         # 卸载
 sudo apm upgrade                # 升级所有可升级包
 sudo apm autoremove             # 清理不再需要的依赖
 sudo apm autoremove --bases     # 回收没有被任何已安装包使用的 base 环境
+sudo apm gc                     # 回收已无引用的旧 base/addon generation 和超额缓存
 apm check                       # 检查已安装包的依赖、冲突与推荐包状态
 apm log [条数]                  # 查看安装/升级/卸载历史
 apm list [--installed|--upgradable|--manual-installed|--all-versions]
@@ -67,6 +91,10 @@ apm clean
 
 ```text
 /var/lib/apm/<包名>/                    软件包本体（files/core、entries、info 等）
+/var/lib/apm/<包名>/files/ace-env-gen   base 当前 generation ID
+/var/lib/apm/<包名>/files/ace-env-versions/<gen>/  保留的旧 base rootfs
+/var/lib/apm/<包名>/files/core-gen      addon 当前 generation ID
+/var/lib/apm/<包名>/files/core-versions/<gen>/     保留的旧 addon core
 /var/lib/apm/<包名>/entries/bin/<命令>   主机命令；安装后链接到 /usr/local/bin
 /var/lib/apm/<包名>/entries/templates/   系统模板；安装后复制到 /usr/share/templates
 /var/lib/apm/<包名>/entries/user-templates/  用户模板；安装后复制到各用户 XDG 模板目录
@@ -75,6 +103,7 @@ apm clean
 /var/lib/apm/apm-conf/db/<包名>/control 安装时保存的原始 control（供 repack 使用）
 /var/lib/apm/apm-conf/lists/            仓库索引、aptss 服务配置缓存
 /var/lib/apm/apm-conf/cache/            下载的 deb 缓存
+/var/lib/apm/apm-conf/base-leases/<包名>/<gen>.lock  运行中实例的 base/addon 租约
 /var/lib/apm/apm-conf/history.log        包操作历史（时间、动作、包名、旧/新版本）
 /var/lib/apm/apm/files/                 宿主侧的运行脚本（ace-run 等）
 ```
@@ -88,6 +117,13 @@ apm clean
   没有事务引用的 `.stage.*` 也会被清理。
 - 数据库里没有记录但包目录还在的残留，`sudo apm remove <包>` 会直接清理
   （正常卸载按 `files.list` + 包目录清理，并删除所有用户的 `~/.apm/<包名>`）。
+- base/addon 升级固定版本：升级前把旧 `files/ace-env` 或 `files/core` 移进事务
+  备份，新版本初始化后旧树落到 `files/*-versions/<generation>/`，等引用结束再删。
+  运行中的 `fuse-overlayfs` 会继承当前 generation 租约文件的共享 `flock`，并在
+  mount 存活期间持有；`apm gc` 用独占锁判断是否可回收。旧版 APM 启动的 daemon
+  没有租约，靠 `/proc/*/fd` 仍指向 `files/ace-env`/`files/core` 兜底判断。
+  `apm gc` 也在安装/升级/卸载、`apm clean` 和 `apm-gc.timer` 中运行；升级发现旧
+  版本被占用时只输出 WARN，不阻塞升级。
 - 写操作（install/remove/upgrade/update/autoremove/hold/unhold/clean/ssinstall/
   ssaudit/migrate）会对 `$APM_STATE_DIR/.lock` 加 `flock` 排他锁，同时运行的两个
   APM 会串行执行（后一个显示等待提示，默认一直等，可用 `APM_LOCK_TIMEOUT=<秒>`
@@ -95,7 +131,7 @@ apm clean
   （list/search/show/run/launch 等）不拿锁。锁文件常驻，不要手动删除。
 - 运维参数可以写在 `/etc/apm/apm.conf`（`KEY=VALUE`，一行一个；只接受
   `APM_REPO_MAX_AGE`/`APM_NO_AUTO_UPDATE`/`APM_CACHE_MAX_MB`/`APM_DISK_MARGIN_MB`/
-  `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`/`APM_HISTORY_MAX_LINES`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
+  `APM_DISK_CHECK`/`APM_LOCK_TIMEOUT`/`APM_HISTORY_MAX_LINES`/`APM_LIFECYCLE`，不执行任何代码）。优先级：环境变量 > 配置文件 > 默认值；
   这个文件由 apm 包提供（conffile，升级不覆盖修改），全部选项默认注释，行为与以前一致。
   例如要系统级关闭索引自动刷新：写 `APM_NO_AUTO_UPDATE=1` 到 `/etc/apm/apm.conf`。
 - `APM_NO_AUTO_UPDATE=1` 即离线模式：`install`/`upgrade`/`ssinstall`/`ssaudit`
@@ -190,6 +226,9 @@ APM_LOCK_TIMEOUT=0
 
 # 操作历史最多保留的条数（0=不限制）
 APM_HISTORY_MAX_LINES=10000
+
+# 0=禁用 systemd 用户 scope 的实例生命周期管理（ps/stop/kill 不可用）
+APM_LIFECYCLE=auto
 ```
 
 - 格式是 `KEY=VALUE`，一行一个；`#` 开头为注释。
@@ -278,6 +317,7 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
 | `APM_DISK_CHECK` | `0`=关闭安装空间预检 |
 | `APM_CONFIG_FILE` | 运维参数配置文件（默认 `/etc/apm/apm.conf`） |
 | `APM_HISTORY_MAX_LINES` | 操作历史最多保留的条数（默认 10000；0=不限制） |
+| `APM_LIFECYCLE` | `0`=禁用 systemd 用户 scope 的 `ps`/`stop`/`kill` 实例管理（默认 `auto`） |
 | `APM_DOWNLOAD_ENGINE=curl` | 强制使用 curl 下载 |
 | `APM_NO_PROGRESS=1` | 关闭下载进度条（非 TTY 会自动关闭） |
 | `IS_ACE_ENV` / `IS_APM_ENV` | 容器内标识（由 ace-run 设置） |
@@ -347,5 +387,7 @@ apm policy <包>                      # 已安装/候选版本
   `apm-repack.sh`（`apm repack`，从已安装状态重建 deb）。
 - 回归测试：`tests/run-quoting-test.sh`（运行/参数/overlay）、
   `tests/native-pkg-test.sh`（原生包管理，本地假仓库，无需 root）、
+  `tests/base-version-test.sh`（base/addon 固定版本与 gc）、
+  `tests/lifecycle-test.sh`（ps/stop/kill 的 scope 元数据与失败分支）、
   `tests/cli-config-test.sh`（`apm cli config` 用户配置接口）与
   `tests/completion-test.sh`（bash 补全，需要 bash-completion）。

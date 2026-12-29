@@ -11,6 +11,8 @@
 # 不需要 root，也不需要真实的 bwrap/fuse-overlayfs/apt/dpkg。
 # =============================================================================
 set -u
+# 测试中不创建真实的 systemd 用户 scope；生命周期另有专门测试。
+export APM_LIFECYCLE=0
 
 REPO_ROOT="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)"
 APM_MAIN="$REPO_ROOT/src/usr/libexec/apm/apm-main"

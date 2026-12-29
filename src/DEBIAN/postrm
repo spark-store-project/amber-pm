@@ -8,6 +8,8 @@
 PACKAGE_NAME="$DPKG_MAINTSCRIPT_PACKAGE"
 systemctl stop apm-daily-update 2>/dev/null || true
 systemctl disable apm-daily-update 2>/dev/null || true
+systemctl stop apm-gc.timer 2>/dev/null || true
+systemctl disable apm-gc.timer 2>/dev/null || true
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     echo "正在卸载 APM，并删除 /var/lib/apm 下的全部应用..."

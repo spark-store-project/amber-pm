@@ -14,6 +14,8 @@
 # 用法：bash tests/run-quoting-test.sh
 # =============================================================================
 set -u
+# 测试使用假 XDG_RUNTIME_DIR/桩程序，不创建真实的 systemd 用户 scope。
+export APM_LIFECYCLE=0
 
 REPO_ROOT="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/apm-quoting-test.XXXXXX")"
@@ -325,6 +327,7 @@ run_apm() {
         TMPDIR="$WORK/tmp" \
         APM_STATE_DIR="$WORK/state" \
         APM_DEBUG=1 \
+        APM_LIFECYCLE=0 \
         XDG_RUNTIME_DIR="$OPTS_DIR" \
         TMPDIR="$WORK/tmp" \
         APM_RUN_EXEC="$WORK/bin/fake-ace-run" \
@@ -393,7 +396,7 @@ out="$(
         PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         HOME="$WORK/home" TMPDIR="$WORK/tmp" \
         APM_STATE_DIR="$WORK/state" XDG_RUNTIME_DIR="$OPTS_DIR" \
-        XDG_CONFIG_HOME="$WORK/xdg" APM_LANG=en \
+        APM_LIFECYCLE=0 XDG_CONFIG_HOME="$WORK/xdg" APM_LANG=en \
         APM_RUN_EXEC="$ACE_RUN" APM_DEBUG=1 \
         BWRAP_ARGV_LOG="$WORK/argv-plan.log" \
         FUSE_LOG="$WORK/fuse.log" UMOUNT_LOG="$WORK/umount.log" STUB_DIR="$WORK" \
@@ -494,7 +497,7 @@ EOF
 
 out="$(
     env -i PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        HOME="$WORK/home" SHELL=/bin/bash \
+        HOME="$WORK/home" SHELL=/bin/bash APM_LIFECYCLE=0 \
         APM_STATE_DIR="$WORK/launcher" \
         "$BASH_BIN" "$APP_LAUNCHER" app '/tmp/file with space.txt' 'a"b' 2>/dev/null
 )"

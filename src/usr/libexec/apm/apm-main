@@ -34,6 +34,8 @@ fi
 # 直接运行 apm / apm -h 只列常用命令（增删改查 + 运行）；高级命令、
 # ssinstall/ssaudit、彩蛋等收进 apm --help-all，避免默认帮助太长。
 show_help() {
+    local _lifecycle_help
+    _lifecycle_help="$(_apm_lifecycle_help_lines)"
     if apm_is_zh; then
         apm_print_zh "$(cat <<EOF
 APM - Amber Package Manager ${VERSION}
@@ -51,6 +53,7 @@ Usage:
   show <包>...           展示包信息
   run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
   launch <包> [参数...]       通过应用启动器启动软件包
+${_lifecycle_help}
 
   -h, --help        显示此帮助
   --help-all        显示完整帮助（含更多高级命令）
@@ -76,6 +79,7 @@ Commands:
   show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
   launch <package> [args...]           Launch a package via its app launcher
+${_lifecycle_help}
 
   -h, --help        Show this help
   --help-all        Show full help (all other commands)
@@ -86,6 +90,8 @@ EOF
 }
 
 show_help_all() {
+    local _lifecycle_help
+    _lifecycle_help="$(_apm_lifecycle_help_lines)"
     if apm_is_zh; then
         apm_print_zh "$(cat <<EOF
 APM - Amber Package Manager ${VERSION}
@@ -103,6 +109,7 @@ Usage:
   show <包>...           展示包信息
   run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
   launch <包> [参数...]       通过应用启动器启动软件包
+${_lifecycle_help}
 
 高级命令:
   reinstall <包>...      重新安装软件包
@@ -115,6 +122,7 @@ Usage:
   download <包>...       下载软件包到当前目录
   repack <包>...         把已安装的包重新打包为 .deb（类似 dpkg-repack）
   clean                  清理下载缓存
+  gc                     回收无引用的旧 base 版本（也会在安装/卸载和定时任务中运行）
   migrate                从旧版管理环境迁移到原生包管理
   debug                  打印主机与 APM 调试信息
   sandbox-run <包> [路径] [参数...]  在沙箱化 HOME 中运行命令
@@ -179,6 +187,7 @@ Commands:
   show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
   launch <package> [args...]           Launch a package via its app launcher
+${_lifecycle_help}
 
 Advanced commands:
   reinstall <pkg>...        Reinstall packages
@@ -191,6 +200,7 @@ Advanced commands:
   download <pkg>...         Download packages to the current directory
   repack <pkg>...           Rebuild .deb files from installed packages (like dpkg-repack)
   clean                     Clean download cache
+  gc                        Reclaim unreferenced old base versions (also runs on install/remove/timer)
   migrate                   Migrate from the legacy management environment
   debug                     Print host and APM diagnostic information
   sandbox-run <package> [EXEC_PATH] [args...]  Run with a sandboxed HOME
@@ -273,6 +283,9 @@ _APM_OVERLAY_USERS_FILE=""
 _APM_OVERLAY_LOCK_FILE=""
 _APM_OVERLAY_LOCK_FD=""
 _APM_OVERLAY_ACTIVE_USERS=()
+_APM_INSTANCE_ID=""
+_APM_INSTANCE_SCOPE=""
+_APM_INSTANCE_META=""
 
 # 挂载点根目录：优先用户私有的 XDG_RUNTIME_DIR，否则用带 uid 的临时目录
 _apm_overlay_base_dir() {
@@ -465,6 +478,7 @@ _apm_overlay_release() {
 _apm_overlay_cleanup() {
     local unmounted=1
 
+    _apm_base_leases_release
     if [ "${_APM_OVERLAY_SHARED:-0}" = "1" ]; then
         _apm_overlay_release
     elif [ "${_APM_OVERLAY_OWNED:-0}" = "1" ]; then
@@ -488,7 +502,238 @@ _apm_overlay_cleanup() {
     _APM_OVERLAY_TEMP_DIR=""
     _APM_OVERLAY_SHARED=0
     _APM_OVERLAY_OWNED=0
+    _apm_instance_cleanup
     return 0
+}
+
+# base 版本租约：进程把 generation 的锁文件以共享 flock 打开；下面的
+# fuse-overlayfs 会继承这些 fd，并在 mount 存活期间一直持有，因此旧版本
+# 的 GC 只要尝试独占锁就能知道是否还有挂载在用。
+_APM_BASE_LEASE_FDS=()
+
+_apm_base_leases_acquire_layers() {
+    local i pkg gen lock fd seen=" "
+    _APM_BASE_LEASE_FDS=()
+    for i in "${!_APM_RT_LAYER_PKG[@]}"; do
+        pkg="${_APM_RT_LAYER_PKG[$i]}"
+        [ -n "$pkg" ] || continue
+        case "$seen" in *" $pkg "*) continue ;; esac
+        seen="$seen$pkg "
+        gen="$(apm_base_current_gen "$pkg" 2>/dev/null || true)"
+        [ -n "$gen" ] || gen="$(apm_addon_current_gen "$pkg" 2>/dev/null || true)"
+        [ -n "$gen" ] || continue
+        lock="$(apm_base_lease_file "$pkg" "$gen")"
+        [ -f "$lock" ] || continue
+        if ! { exec {fd}<"$lock"; } 2>/dev/null; then
+            continue
+        fi
+        if flock -s "$fd" 2>/dev/null; then
+            _APM_BASE_LEASE_FDS+=("$fd")
+        else
+            eval "exec $fd<&-"
+        fi
+    done
+}
+
+_apm_base_leases_release() {
+    local fd
+    for fd in "${_APM_BASE_LEASE_FDS[@]}"; do
+        [ -n "$fd" ] || continue
+        eval "exec $fd<&-" 2>/dev/null || true
+    done
+    _APM_BASE_LEASE_FDS=()
+}
+
+# =============================================================================
+# 运行实例生命周期（systemd 用户实例 transient scope）
+#
+# 每个 apm run 实例对应一个 apm-<ID>.scope。scope 是 systemd 管理的进程
+# 单元，所以即使应用 fork 或 daemonize，仍可通过 systemd 一次性停止/发信号。
+# 我们只把实际运行的应用放进 scope；apm 自己的 supervisor（以及它持有的
+# overlay/fuse-overlayfs 生命周期）留在 scope 外。
+#
+# 没有 systemd 用户实例时绝不降级为 /proc 扫描模式。apm run 仍会直接运行应用
+#（不记录实例），但 apm ps/stop/kill 会明确返回不可用。
+# =============================================================================
+_apm_instance_runtime_dir() {
+    local d
+    d="${XDG_RUNTIME_DIR:-}"
+    if [ -n "$d" ] && [ -d "$d" ] && [ -O "$d" ] && [ -w "$d" ]; then
+        printf '%s\n' "$d"
+        return 0
+    fi
+    d="/run/user/$(id -u)"
+    if [ -d "$d" ] && [ -O "$d" ] && [ -w "$d" ]; then
+        printf '%s\n' "$d"
+        return 0
+    fi
+    return 1
+}
+
+_apm_instance_dir() {
+    local rt
+    rt="$(_apm_instance_runtime_dir)" || return 1
+    printf '%s/apm/instances\n' "$rt"
+}
+
+_apm_instance_dir_ensure() {
+    local rt dir
+    rt="$(_apm_instance_runtime_dir)" || return 1
+    dir="$rt/apm/instances"
+    ( umask 077; mkdir -p -- "$rt/apm" "$dir" ) 2>/dev/null || return 1
+    chmod 700 -- "$dir" 2>/dev/null || true
+    [ -O "$dir" ] || return 1
+    printf '%s\n' "$dir"
+}
+
+_apm_lifecycle_enabled() {
+    [ "${APM_LIFECYCLE:-auto}" != "0" ]
+}
+
+_apm_user_systemd_available() {
+    _apm_lifecycle_enabled || return 1
+    command -v systemctl >/dev/null 2>&1 || return 1
+    _apm_instance_dir >/dev/null 2>&1 || return 1
+    systemctl --user show-environment >/dev/null 2>&1
+}
+
+_apm_scope_launch_available() {
+    _apm_user_systemd_available || return 1
+    command -v systemd-run >/dev/null 2>&1 || return 1
+    local unit="apm-check-$(id -u)-$$-$RANDOM.scope"
+    systemd-run --user --quiet --scope --collect --unit="$unit" -- true >/dev/null 2>&1
+}
+
+_apm_instance_new_id() {
+    local dir="$1"
+    local i id
+    for i in 1 2 3 4 5 6 7 8; do
+        id="$(printf '%04x%04x' "$RANDOM" "$RANDOM")"
+        [ ! -e "$dir/$id.meta" ] || continue
+        if command -v systemctl >/dev/null 2>&1 &&
+           systemctl --user cat "apm-$id.scope" >/dev/null 2>&1; then
+            continue
+        fi
+        printf '%s\n' "$id"
+        return 0
+    done
+    return 1
+}
+
+_apm_instance_meta_write() { # 文件 id 包名 scope
+    local file="$1"
+    local tmp="${file}.tmp.$$"
+    (
+        umask 077
+        {
+            printf 'version=1\n'
+            printf 'id=%s\n' "$2"
+            printf 'package=%s\n' "$3"
+            printf 'scope=%s\n' "$4"
+            printf 'started=%s\n' "$(date +%s)"
+            printf 'launcher_pid=%s\n' "$$"
+        } > "$tmp"
+    ) || {
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    }
+    if ! mv -f -- "$tmp" "$file" 2>/dev/null; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+_apm_instance_meta_get() { # 文件 键
+    [ -f "$1" ] || return 0
+    awk -F= -v key="$2" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$1" 2>/dev/null
+}
+
+_apm_instance_launcher_alive() { # 文件
+    local pid
+    pid="$(_apm_instance_meta_get "$1" launcher_pid)"
+    case "$pid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null
+}
+
+_apm_scope_state() {
+    systemctl --user is-active "$1" 2>/dev/null || true
+}
+
+_apm_scope_active() {
+    case "$(_apm_scope_state "$1")" in
+        active | activating | reloading | deactivating) return 0 ;;
+    esac
+    return 1
+}
+
+_apm_scope_wait_inactive() {
+    local scope="$1"
+    while _apm_scope_active "$scope"; do
+        sleep 0.2
+    done
+}
+
+_apm_scope_pids() {
+    local unit="$1"
+    local cg root path pid
+    [ -n "$unit" ] || return 0
+    cg="$(systemctl --user show -p ControlGroup "$unit" 2>/dev/null |
+        sed -n 's/^ControlGroup=//p' | head -n 1)"
+    if [ -n "$cg" ]; then
+        for root in /sys/fs/cgroup /sys/fs/cgroup/systemd /sys/fs/cgroup/unified; do
+            path="$root$cg/cgroup.procs"
+            if [ -f "$path" ]; then
+                sort -n -- "$path" 2>/dev/null
+                return 0
+            fi
+        done
+    fi
+    for path in /proc/[0-9]*; do
+        [ -r "$path/cgroup" ] || continue
+        grep -Fq -- "/$unit" "$path/cgroup" 2>/dev/null || continue
+        pid="${path#/proc/}"
+        printf '%s\n' "$pid"
+    done | sort -n
+}
+
+_apm_instance_cleanup() {
+    if [ -n "${_APM_INSTANCE_META:-}" ]; then
+        if [ -z "${_APM_INSTANCE_SCOPE:-}" ] ||
+           ! _apm_scope_active "$_APM_INSTANCE_SCOPE"; then
+            rm -f -- "$_APM_INSTANCE_META" 2>/dev/null || true
+        fi
+    fi
+    _APM_INSTANCE_ID=""
+    _APM_INSTANCE_SCOPE=""
+    _APM_INSTANCE_META=""
+}
+
+_apm_lifecycle_require() {
+    if ! _apm_user_systemd_available; then
+        log.error "$(apm_t "当前环境没有可用的 systemd 用户实例，apm ps/stop/kill 不可用" \
+            "No usable systemd user instance; apm ps/stop/kill are not available")"
+        return 1
+    fi
+}
+
+_apm_lifecycle_help_lines() {
+    _apm_user_systemd_available >/dev/null 2>&1 || return 0
+    if apm_is_zh; then
+        cat <<'EOF'
+  ps                     列出正在运行的 APM 实例
+  stop <ID|包名>         优雅停止 APM 实例
+  kill [-s 信号] <ID|包名>  向 APM 实例发送信号（默认 SIGTERM）
+EOF
+    else
+        cat <<'EOF'
+  ps                      List running APM instances
+  stop <ID|pkg>           Gracefully stop an APM instance
+  kill [-s SIGNAL] <ID|pkg>  Send a signal to an APM instance (default SIGTERM)
+EOF
+    fi
 }
 
 # =============================================================================
@@ -506,6 +751,10 @@ apm_exec(){
     _APM_OVERLAY_LOCK_FILE=""
     _APM_OVERLAY_LOCK_FD=""
     _APM_OVERLAY_ACTIVE_USERS=()
+    _APM_BASE_LEASE_FDS=()
+    _APM_INSTANCE_ID=""
+    _APM_INSTANCE_SCOPE=""
+    _APM_INSTANCE_META=""
     trap '_apm_overlay_cleanup' EXIT
     trap '_apm_overlay_cleanup; exit 130' INT
     trap '_apm_overlay_cleanup; exit 143' TERM HUP
@@ -567,6 +816,8 @@ apm_exec(){
     log.debug "Mounting overlayfs"
     log.debug "lowerdir=$lowerdir"
 
+    _apm_base_leases_acquire_layers
+
     if [ "$need_temp" = "0" ] &&
        command -v flock >/dev/null 2>&1 &&
        command -v mountpoint >/dev/null 2>&1; then
@@ -598,6 +849,32 @@ apm_exec(){
         _APM_OVERLAY_OWNED=1
     fi
 
+    # fuse-overlayfs 已经拿到 lease fd 的副本；父 shell 不再需要持有。
+    _apm_base_leases_release
+
+    # 用户 systemd 可用时，把应用放进一个独立的 transient scope。
+    # 失败/不可用时保持原有直接启动行为；ps/stop/kill 不会降级到其他模式。
+    local instance_id="" instance_scope="" instance_meta=""
+    if _apm_scope_launch_available; then
+        local instance_dir=""
+        instance_dir="$(_apm_instance_dir_ensure 2>/dev/null || true)"
+        if [ -n "$instance_dir" ]; then
+            instance_id="$(_apm_instance_new_id "$instance_dir" 2>/dev/null || true)"
+            if [ -n "$instance_id" ]; then
+                instance_scope="apm-${instance_id}.scope"
+                instance_meta="${instance_dir}/${instance_id}.meta"
+                if ! _apm_instance_meta_write "$instance_meta" "$instance_id" "$coredir" "$instance_scope"; then
+                    instance_id=""
+                    instance_scope=""
+                    instance_meta=""
+                fi
+            fi
+        fi
+    fi
+    _APM_INSTANCE_ID="$instance_id"
+    _APM_INSTANCE_SCOPE="$instance_scope"
+    _APM_INSTANCE_META="$instance_meta"
+
     # ---------------------------------------------------------------------
     # 执行（参数原样传递，退出码原样返回）
     # ---------------------------------------------------------------------
@@ -607,21 +884,307 @@ apm_exec(){
         _apm_overlay_cleanup
         return 1
     }
-    if ! apm_runtime_build_env "$_APM_OVERLAY_MOUNT_DIR" ||
-       ! apm_runtime_build_mounts "$_APM_OVERLAY_MOUNT_DIR" ||
+    if ! apm_runtime_build_env "$_APM_OVERLAY_MOUNT_DIR"; then
+        rm -f -- "$planfile"
+        _apm_overlay_cleanup
+        return 1
+    fi
+    if [ -n "$instance_id" ]; then
+        _apm_rt_env_set APM_INSTANCE_ID "$instance_id"
+    fi
+    if ! apm_runtime_build_mounts "$_APM_OVERLAY_MOUNT_DIR" ||
        ! apm_runtime_write_exec_plan "$planfile"; then
         rm -f -- "$planfile"
         _apm_overlay_cleanup
         return 1
     fi
     apm_runtime_log_warnings
-    chrootEnvPath="$_APM_OVERLAY_MOUNT_DIR" APM_PKG_NAME="$coredir" \
-        APM_RUNTIME_PLAN_FILE="$planfile" "$APM_RUN_EXEC" "$@"
-    local rc=$?
+    local rc=0
+    if [ -n "$instance_id" ]; then
+        # 只包应用进程；systemd-run 本身是 supervisor 的子进程，不在 scope 内。
+        # 通过环境继承把运行 APM 所需的变量传给 scope 内的命令。
+        env "chrootEnvPath=$_APM_OVERLAY_MOUNT_DIR" \
+            "APM_PKG_NAME=$coredir" \
+            "APM_RUNTIME_PLAN_FILE=$planfile" \
+            "APM_INSTANCE_ID=$instance_id" \
+            systemd-run --user --quiet --scope --collect \
+                --unit="$instance_scope" \
+                --description="APM $coredir $instance_id" \
+                --property=KillMode=control-group \
+                --property=TimeoutStopSec=15 \
+                -- "$APM_RUN_EXEC" "$@"
+        rc=$?
+        # --scope 在主进程退出后就会返回，但后台子进程仍可能在该 scope 中。
+        # 保持 overlay 和实例元数据，直到 scope 彻底为空（或用户主动 stop）。
+        _apm_scope_wait_inactive "$instance_scope"
+    else
+        chrootEnvPath="$_APM_OVERLAY_MOUNT_DIR" APM_PKG_NAME="$coredir" \
+            APM_RUNTIME_PLAN_FILE="$planfile" "$APM_RUN_EXEC" "$@"
+        rc=$?
+    fi
 
     rm -f -- "$planfile" 2>/dev/null || true
     _apm_overlay_cleanup
     trap - EXIT INT TERM HUP
+    return "$rc"
+}
+
+# 把一个目标（实例 ID、scope 名或包名）解析成仍活跃的实例元数据文件。
+_apm_instance_resolve_targets() {
+    local dir="$1"
+    shift
+    local target file id pkg scope matched
+    local -a files=()
+    local -A seen=()
+
+    for target in "$@"; do
+        matched=0
+        for file in "$dir"/*.meta; do
+            [ -f "$file" ] || continue
+            id="$(_apm_instance_meta_get "$file" id)"
+            pkg="$(_apm_instance_meta_get "$file" package)"
+            scope="$(_apm_instance_meta_get "$file" scope)"
+            case "$scope" in
+                apm-*.scope) ;;
+                *) continue ;;
+            esac
+            [ -n "$id" ] && [ -n "$pkg" ] || continue
+            if [ "$target" != "$id" ] && [ "$target" != "$scope" ] &&
+               [ "$target" != "$pkg" ]; then
+                continue
+            fi
+            if ! _apm_scope_active "$scope"; then
+                # 元数据在 scope 真正建立前写入；启动中的实例要保留。
+                _apm_instance_launcher_alive "$file" && continue
+                rm -f -- "$file" 2>/dev/null || true
+                continue
+            fi
+            matched=1
+            if [ -z "${seen[$file]:-}" ]; then
+                seen["$file"]=1
+                files+=("$file")
+            fi
+        done
+        if [ "$matched" = "0" ]; then
+            log.error "$(printf "$(apm_t "找不到正在运行的 APM 实例: %s" "No running APM instance matches: %s")" "$target")"
+            return 1
+        fi
+    done
+
+    local f
+    for f in "${files[@]}"; do
+        printf '%s\n' "$f"
+    done
+    return 0
+}
+
+_apm_cmd_ps() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h | --help)
+                log.info "$(apm_t "用法: apm ps" "Usage: apm ps")"
+                return 0
+                ;;
+            *)
+                log.error "$(apm_t "用法: apm ps" "Usage: apm ps")"
+                return 1
+                ;;
+        esac
+    done
+
+    _apm_lifecycle_require || return 1
+
+    local dir file id pkg scope state started started_text pids first_pid procs
+    local header=0
+    dir="$(_apm_instance_dir 2>/dev/null || true)"
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+        log.info "$(apm_t "没有正在运行的 APM 实例" "No running APM instances")"
+        return 0
+    fi
+
+    for file in "$dir"/*.meta; do
+        [ -f "$file" ] || continue
+        id="$(_apm_instance_meta_get "$file" id)"
+        pkg="$(_apm_instance_meta_get "$file" package)"
+        scope="$(_apm_instance_meta_get "$file" scope)"
+        case "$scope" in
+            apm-*.scope) ;;
+            *) continue ;;
+        esac
+        [ -n "$id" ] && [ -n "$pkg" ] || continue
+        state="$(_apm_scope_state "$scope")"
+        case "$state" in
+            active | activating | reloading | deactivating) ;;
+            *)
+                if _apm_instance_launcher_alive "$file"; then
+                    continue
+                fi
+                rm -f -- "$file" 2>/dev/null || true
+                continue
+                ;;
+        esac
+
+        pids="$(_apm_scope_pids "$scope")"
+        first_pid="-"
+        procs=0
+        if [ -n "$pids" ]; then
+            first_pid="$(printf '%s\n' "$pids" | head -n 1)"
+            procs="$(printf '%s\n' "$pids" | wc -l | tr -d ' ')"
+        fi
+        started="$(_apm_instance_meta_get "$file" started)"
+        case "$started" in
+            '' | *[!0-9]*) started_text="-" ;;
+            *) started_text="$(date -d "@$started" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$started")" ;;
+        esac
+
+        if [ "$header" = "0" ]; then
+            printf '%-8s  %-28s  %-10s  %-7s  %-5s  %s\n' \
+                ID PACKAGE STATE PID PROCS STARTED
+            header=1
+        fi
+        printf '%-8s  %-28s  %-10s  %-7s  %-5s  %s\n' \
+            "$id" "$pkg" "$state" "$first_pid" "$procs" "$started_text"
+    done
+
+    if [ "$header" = "0" ]; then
+        log.info "$(apm_t "没有正在运行的 APM 实例" "No running APM instances")"
+    fi
+    return 0
+}
+
+_apm_cmd_stop() {
+    local -a targets=()
+    local arg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h | --help)
+                log.info "$(apm_t "用法: apm stop <实例ID|包名|scope>" "Usage: apm stop <INSTANCE_ID|PACKAGE|SCOPE>")"
+                return 0
+                ;;
+            --)
+                shift
+                targets+=("$@")
+                break
+                ;;
+            -*)
+                log.error "$(apm_t "用法: apm stop <实例ID|包名|scope>" "Usage: apm stop <INSTANCE_ID|PACKAGE|SCOPE>")"
+                return 1
+                ;;
+            *)
+                targets+=("$1")
+                ;;
+        esac
+        shift
+    done
+    if [ "${#targets[@]}" -eq 0 ]; then
+        log.error "$(apm_t "用法: apm stop <实例ID|包名|scope>" "Usage: apm stop <INSTANCE_ID|PACKAGE|SCOPE>")"
+        return 1
+    fi
+
+    _apm_lifecycle_require || return 1
+
+    local dir files file id pkg scope rc=0
+    dir="$(_apm_instance_dir 2>/dev/null || true)"
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+        log.error "$(apm_t "找不到正在运行的 APM 实例" "No running APM instance found")"
+        return 1
+    fi
+    files="$(_apm_instance_resolve_targets "$dir" "${targets[@]}")" || return 1
+
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        id="$(_apm_instance_meta_get "$file" id)"
+        pkg="$(_apm_instance_meta_get "$file" package)"
+        scope="$(_apm_instance_meta_get "$file" scope)"
+        log.info "$(printf "$(apm_t "正在停止 %s (%s)" "Stopping %s (%s)")" "$pkg" "$id")"
+        if systemctl --user stop "$scope"; then
+            log.info "$(printf "$(apm_t "已停止 %s (%s)" "Stopped %s (%s)")" "$pkg" "$id")"
+            if ! _apm_scope_active "$scope"; then
+                rm -f -- "$file" 2>/dev/null || true
+            fi
+        else
+            log.error "$(printf "$(apm_t "停止失败 %s (%s)" "Failed to stop %s (%s)")" "$pkg" "$id")"
+            rc=1
+        fi
+    done <<< "$files"
+    return "$rc"
+}
+
+_apm_cmd_kill() {
+    local signal="SIGTERM"
+    local -a targets=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h | --help)
+                log.info "$(apm_t "用法: apm kill [-s 信号] <实例ID|包名|scope>" "Usage: apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>")"
+                return 0
+                ;;
+            -s | --signal)
+                shift
+                [ $# -gt 0 ] || {
+                    log.error "$(apm_t "缺少信号名" "Signal name required")"
+                    return 1
+                }
+                signal="$1"
+                ;;
+            --signal=*)
+                signal="${1#--signal=}"
+                ;;
+            --)
+                shift
+                targets+=("$@")
+                break
+                ;;
+            -9)
+                signal="SIGKILL"
+                ;;
+            -[0-9]*)
+                signal="${1#-}"
+                ;;
+            -*)
+                log.error "$(apm_t "用法: apm kill [-s 信号] <实例ID|包名|scope>" "Usage: apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>")"
+                return 1
+                ;;
+            *)
+                targets+=("$1")
+                ;;
+        esac
+        shift
+    done
+    if [ "${#targets[@]}" -eq 0 ]; then
+        log.error "$(apm_t "用法: apm kill [-s 信号] <实例ID|包名|scope>" "Usage: apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>")"
+        return 1
+    fi
+    case "$signal" in
+        '' | *[!A-Za-z0-9+_-]*)
+            log.error "$(apm_t "无效的信号名" "Invalid signal name")"
+            return 1
+            ;;
+    esac
+
+    _apm_lifecycle_require || return 1
+
+    local dir files file id pkg scope rc=0
+    dir="$(_apm_instance_dir 2>/dev/null || true)"
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+        log.error "$(apm_t "找不到正在运行的 APM 实例" "No running APM instance found")"
+        return 1
+    fi
+    files="$(_apm_instance_resolve_targets "$dir" "${targets[@]}")" || return 1
+
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        id="$(_apm_instance_meta_get "$file" id)"
+        pkg="$(_apm_instance_meta_get "$file" package)"
+        scope="$(_apm_instance_meta_get "$file" scope)"
+        if systemctl --user kill --kill-who=all --signal="$signal" "$scope"; then
+            log.info "$(printf "$(apm_t "已向 %s (%s) 发送信号 %s" "Sent signal to %s (%s): %s")" "$pkg" "$id" "$signal")"
+        else
+            log.error "$(printf "$(apm_t "发送信号失败 %s (%s)" "Failed to send signal to %s (%s)")" "$pkg" "$id")"
+            rc=1
+        fi
+    done <<< "$files"
     return "$rc"
 }
 
@@ -767,7 +1330,7 @@ apm_debug_info() {
     for v in APM_ROOT APM_STATE_DIR APM_REPO_URL APM_SPARK_URL APM_KEYRING \
              APM_INSECURE APM_DEBUG APM_NO_TRIGGERS APM_DOWNLOAD_ENGINE APM_HOME_DIRS \
              APM_LOCK_TIMEOUT APM_REPO_MAX_AGE APM_NO_AUTO_UPDATE \
-             APM_CACHE_MAX_MB APM_DISK_MARGIN_MB APM_CONFIG_FILE; do
+             APM_CACHE_MAX_MB APM_DISK_MARGIN_MB APM_CONFIG_FILE APM_LIFECYCLE; do
         if [ -n "${!v:-}" ]; then
             printf '  %s=%s\n' "$v" "${!v}"
             shown=1
@@ -877,6 +1440,11 @@ case "$1" in
         apm_cmd_clean "$@"
         exit $?
         ;;
+    gc)
+        shift
+        apm_cmd_gc "$@"
+        exit $?
+        ;;
     repack)
         shift
         apm_cmd_repack "$@"
@@ -896,6 +1464,21 @@ case "$1" in
             log.error "Error: Operation failed"
             exit $exit_code
         fi
+        ;;
+    ps)
+        shift
+        _apm_cmd_ps "$@"
+        exit $?
+        ;;
+    stop)
+        shift
+        _apm_cmd_stop "$@"
+        exit $?
+        ;;
+    kill)
+        shift
+        _apm_cmd_kill "$@"
+        exit $?
         ;;
     run)
         if [ -z "$2" ]; then

@@ -1070,6 +1070,285 @@ apm_base_init() { # 包名
 }
 
 # ---------------------------------------------------------------------------
+# base/addon 版本保留 / 引用判断
+#
+# base rootfs / addon core 的当前版本仍在原来的 files/ace-env 或 files/core，
+# 老版本放进 files/ace-env-versions/<generation>/ 或 files/core-versions/<generation>/。
+# 正在运行的 fuse-overlayfs 在挂载时会打开 lowerdir 目录的 fd；把旧树改名后，
+# 它仍通过这个 fd 读取旧树。
+# 只要旧树不删除，运行中的应用就不受影响。删除时机由两部分判断：
+#   1. 运行时把当前 generation 的锁文件以共享 flock 继承给 fuse-overlayfs；
+#   2. 兼容旧 APM 启动的 daemon：检查它的 fd 是否还指向旧 rootfs。
+# 旧 generation 只有在所有权都没有时才允许回收。
+# ---------------------------------------------------------------------------
+apm_base_current_gen() { # 包名
+    local file gen=""
+    file="$APM_STATE_DIR/$1/files/ace-env-gen"
+    [ -f "$file" ] || return 0
+    IFS= read -r gen < "$file" || [ -n "$gen" ] || return 0
+    case "$gen" in
+        '' | *[!A-Za-z0-9._-]*) return 0 ;;
+    esac
+    printf '%s\n' "$gen"
+}
+
+apm_addon_current_gen() { # 包名
+    local file gen=""
+    file="$APM_STATE_DIR/$1/files/core-gen"
+    [ -f "$file" ] || return 0
+    IFS= read -r gen < "$file" || [ -n "$gen" ] || return 0
+    case "$gen" in
+        '' | *[!A-Za-z0-9._-]*) return 0 ;;
+    esac
+    printf '%s\n' "$gen"
+}
+
+_apm_pkg_is_addon() { # 包名 [staging目录]
+    local pkg="$1" stage="${2:-}" pkgdir d f name
+    local -a dirs files
+    pkgdir="$(apm_pkg_root "$pkg")"
+    [ -f "$pkgdir/info_addon_base" ] && return 0
+    [ -f "$pkgdir/files/core-gen" ] && return 0
+    [ -n "$stage" ] && [ -f "$stage/var/lib/apm/$pkg/info_addon_base" ] && return 0
+    dirs=("$APM_STATE_DIR"/*/info_layer_addons.d)
+    files=("$APM_STATE_DIR"/*/info_layer_addons)
+    if [ -n "$stage" ]; then
+        dirs+=("$stage"/var/lib/apm/*/info_layer_addons.d)
+        files+=("$stage"/var/lib/apm/*/info_layer_addons)
+    fi
+    for d in "${dirs[@]}"; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -e "$f" ] || continue
+            name="${f##*/}"
+            name="${name#*-}"
+            [ "$name" = "$pkg" ] && return 0
+        done
+    done
+    for f in "${files[@]}"; do
+        [ -f "$f" ] || continue
+        grep -Fxq -- "$pkg" "$f" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+_apm_base_new_gen_id() { # 旧版本
+    local version="${1:-unknown}" safe
+    safe="$(printf '%s' "$version" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-48)"
+    printf '%s-%s-%s-%s\n' "$safe" "$(date +%Y%m%d%H%M%S)" "$$" "$RANDOM"
+}
+
+apm_base_lease_root() {
+    printf '%s/base-leases\n' "$APM_CONF_DIR"
+}
+
+apm_base_lease_file() { # 包名 generation
+    printf '%s/%s/%s.lock\n' "$(apm_base_lease_root)" "$1" "$2"
+}
+
+apm_base_ensure_lease_file() { # 包名 generation
+    local dir lock
+    dir="$(apm_base_lease_root)/$1"
+    mkdir -p -- "$dir" 2>/dev/null || return 1
+    chmod 0755 -- "$(apm_base_lease_root)" "$dir" 2>/dev/null || true
+    lock="$dir/$2.lock"
+    if [ ! -e "$lock" ]; then
+        ( umask 022; : > "$lock" ) 2>/dev/null || return 1
+    fi
+    chmod 0644 -- "$lock" 2>/dev/null || true
+    return 0
+}
+
+apm_base_lease_busy() { # 包名 generation；0=有人持有共享锁
+    local lock fd
+    [ -n "${2:-}" ] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    lock="$(apm_base_lease_file "$1" "$2")"
+    [ -f "$lock" ] || return 1
+    if ! { exec {fd}<"$lock"; } 2>/dev/null; then
+        # 无法检查时保守处理，宁可暂时不回收。
+        return 0
+    fi
+    if flock -n -x "$fd" 2>/dev/null; then
+        flock -u "$fd" 2>/dev/null || true
+        eval "exec $fd<&-"
+        return 1
+    fi
+    eval "exec $fd<&-"
+    return 0
+}
+
+_apm_base_fuse_pids() { # rootfs 路径 -> 仍打开其目录/文件的 fuse-overlayfs PID
+    local root pid pid_path comm fd link
+    root="$(realpath -m -- "$1" 2>/dev/null || printf '%s' "$1")"
+    [ -n "$root" ] || return 0
+    for pid_path in /proc/[0-9]*; do
+        [ -d "$pid_path" ] || continue
+        pid="${pid_path#/proc/}"
+        { IFS= read -r comm < "$pid_path/comm"; } 2>/dev/null || continue
+        case "$comm" in
+            fuse-overlayfs*) ;;
+            *) continue ;;
+        esac
+        for fd in "$pid_path"/fd/*; do
+            [ -e "$fd" ] || continue
+            link="$(readlink -- "$fd" 2>/dev/null)" || continue
+            case "$link" in
+                "$root" | "$root"/*)
+                    printf '%s\n' "$pid"
+                    break
+                    ;;
+            esac
+        done
+    done
+}
+
+_apm_base_active_use_count() { # 包名 rootfs [generation]
+    local pkg="$1" root="$2" gen="${3:-}" count=0 pid
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        count=$((count + 1))
+    done < <(_apm_base_fuse_pids "$root")
+    if [ "$count" = "0" ] && [ -n "$gen" ] && apm_base_lease_busy "$pkg" "$gen"; then
+        count=1
+    fi
+    printf '%s\n' "$count"
+}
+
+apm_base_versions_gc() {
+    local versions_root versions_suffix version_dir pkg pkgdir gen
+    local lease_root lease_pkg_dir cur_base cur_addon lock_file file_gen
+    # base 的旧 rootfs 和 addon 的旧 core 都放在各自包的 files/*-versions/ 下。
+    for versions_suffix in ace-env-versions core-versions; do
+        for versions_root in "$APM_STATE_DIR"/*/files/$versions_suffix; do
+            [ -d "$versions_root" ] || continue
+            pkgdir="${versions_root%/files/$versions_suffix}"
+            pkg="${pkgdir##*/}"
+            for version_dir in "$versions_root"/*; do
+                [ -d "$version_dir" ] || continue
+                gen="${version_dir##*/}"
+                if apm_base_lease_busy "$pkg" "$gen"; then
+                    log.debug "旧层仍被引用，保留: $pkg ($gen)"
+                    continue
+                fi
+                if [ -n "$(_apm_base_fuse_pids "$version_dir" 2>/dev/null | head -n 1)" ]; then
+                    log.debug "旧层仍被旧版 fuse-overlayfs 打开，保留: $pkg ($gen)"
+                    continue
+                fi
+                if ! rm -rf -- "$version_dir"; then
+                    log.warn "$(printf "$(apm_t "无法清理旧层版本: %s" "Cannot remove old layer version: %s")" "$version_dir")"
+                    continue
+                fi
+                rm -f -- "$(apm_base_lease_file "$pkg" "$gen")" 2>/dev/null || true
+                log.debug "已清理旧层版本: $pkg ($gen)"
+            done
+            rmdir -- "$versions_root" 2>/dev/null || true
+            rmdir -- "$(apm_base_lease_root)/$pkg" 2>/dev/null || true
+        done
+    done
+    # 清掉没有对应版本目录、也不是当前 generation 的残留租约文件（例如包早先
+    # 被卸载或旧版本在升级前已经清理）。当前版本的租约保留，运行时还要用。
+    lease_root="$(apm_base_lease_root)"
+    for lease_pkg_dir in "$lease_root"/*; do
+        [ -d "$lease_pkg_dir" ] || continue
+        pkg="${lease_pkg_dir##*/}"
+        cur_base="$(apm_base_current_gen "$pkg")"
+        cur_addon="$(apm_addon_current_gen "$pkg")"
+        for lock_file in "$lease_pkg_dir"/*.lock; do
+            [ -f "$lock_file" ] || continue
+            file_gen="${lock_file##*/}"
+            file_gen="${file_gen%.lock}"
+            [ "$file_gen" = "$cur_base" ] && continue
+            [ "$file_gen" = "$cur_addon" ] && continue
+            if [ -d "$APM_STATE_DIR/$pkg/files/ace-env-versions/$file_gen" ] ||
+               [ -d "$APM_STATE_DIR/$pkg/files/core-versions/$file_gen" ]; then
+                continue
+            fi
+            rm -f -- "$lock_file" 2>/dev/null || true
+        done
+        rmdir -- "$lease_pkg_dir" 2>/dev/null || true
+    done
+    return 0
+}
+
+_apm_layer_version_finalize() { # 包名 旧 generation 环境目录名 gen文件名 versions目录名 元数据前缀
+    local pkg="$1" old_gen="${2:-}" env_name="$3" gen_name="$4"
+    local versions_name="$5" meta_prefix="$6" tdir="${_APM_TXN_DIR:-}"
+    local pkgdir rootfs versions backup target
+    local old_gen_file new_gen tmp lock_file version env_meta old_meta
+    [ -n "$tdir" ] && [ -d "$tdir" ] || return 0
+    pkgdir="$(apm_pkg_root "$pkg")"
+    rootfs="$pkgdir/files/$env_name"
+    [ -d "$rootfs" ] || return 0
+    env_meta="$tdir/$meta_prefix-env-path"
+    old_meta="$tdir/$meta_prefix-old-version-path"
+
+    # 1. 旧 rootfs 从事务备份移进版本目录。此时新 rootfs 已生成，旧树不再
+    #    是当前版本；事务失败时由 _apm_txn_rollback_dir 把它挪回来。
+    if [ -n "$old_gen" ]; then
+        backup="$tdir/backup/${rootfs#/}"
+        if [ -e "$backup" ] || [ -L "$backup" ]; then
+            versions="$pkgdir/files/$versions_name"
+            if [ ! -d "$versions" ]; then
+                mkdir -p -- "$versions" || return 1
+                _apm_txn_note_created "$tdir/created-dirs" "$versions" || true
+            fi
+            target="$versions/$old_gen"
+            if [ -e "$target" ] || [ -L "$target" ]; then
+                log.error "$(printf "$(apm_t "%s: 旧层版本目录已存在: %s" "%s: old layer version directory already exists: %s")" "$pkg" "$target")"
+                return 1
+            fi
+            printf '%s\n' "$rootfs" > "$env_meta" || return 1
+            printf '%s\n' "$target" > "$old_meta" || return 1
+            if ! mv -f -- "$backup" "$target"; then
+                log.error "$(printf "$(apm_t "%s: 无法保留旧层版本 %s" "%s: cannot retain old layer version %s")" "$pkg" "$target")"
+                return 1
+            fi
+        else
+            log.debug "$pkg: old $env_name backup not found: $backup"
+        fi
+    fi
+
+    # 2. 当前 generation 的 ID 和租约文件。运行时用这个 ID 打开共享锁，
+    #    旧 generation 的锁文件保留到版本目录被回收。
+    old_gen_file="$pkgdir/files/$gen_name"
+    if [ -e "$old_gen_file" ]; then
+        _apm_txn_backup_path "$old_gen_file" || return 1
+    else
+        _apm_txn_note_created "$tdir/created" "$old_gen_file" || true
+    fi
+    version="$(apm_db_version "$pkg" 2>/dev/null || true)"
+    new_gen="$(_apm_base_new_gen_id "${version:-unknown}")"
+    tmp="$old_gen_file.tmp.$$"
+    _apm_txn_note_created "$tdir/created" "$tmp" || true
+    printf '%s\n' "$new_gen" > "$tmp" || {
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    }
+    if ! mv -f -- "$tmp" "$old_gen_file"; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    lock_file="$(apm_base_lease_file "$pkg" "$new_gen")"
+    if [ ! -e "$lock_file" ]; then
+        _apm_txn_note_created "$tdir/created" "$lock_file" || true
+    fi
+    if ! apm_base_ensure_lease_file "$pkg" "$new_gen"; then
+        log.error "$(printf "$(apm_t "%s: 无法创建引用租约 %s" "%s: cannot create reference lease %s")" "$pkg" "$lock_file")"
+        return 1
+    fi
+    return 0
+}
+
+_apm_base_version_finalize() { # 包名 旧 generation
+    _apm_layer_version_finalize "$1" "${2:-}" ace-env ace-env-gen ace-env-versions base
+}
+
+_apm_addon_version_finalize() { # 包名 旧 generation
+    _apm_layer_version_finalize "$1" "${2:-}" core core-gen core-versions addon
+}
+
+# ---------------------------------------------------------------------------
 # 安装事务（失败/中断回滚）
 #
 # 安装会先把 deb 解到 staging，再合并进系统，然后跑 base 初始化、写数据库。
@@ -1184,6 +1463,7 @@ _apm_txn_rollback_dir() { # 事务目录
     local tdir="$1"
     [ -d "$tdir" ] || return 0
     local pkg pkg_existed db_existed staged listfile p dbdir
+    local layer_prefix layer_env_path layer_old_version_path
     pkg="$(_apm_txn_meta "$tdir" pkg)"
     pkg_existed="$(_apm_txn_meta "$tdir" pkg_existed)"
     db_existed="$(_apm_txn_meta "$tdir" db_existed)"
@@ -1235,6 +1515,31 @@ _apm_txn_rollback_dir() { # 事务目录
             fi
         done
     fi
+
+    # 4.1 固定版本层：升级成功到一半时旧 rootfs 已从备份目录移进
+    #     files/*-versions/。这里把它挪回原来的当前路径，并删除本次新生成
+    #     的 rootfs；否则旧 base/addon 会丢。
+    for layer_prefix in base addon; do
+        layer_env_path=""
+        layer_old_version_path=""
+        if [ -f "$tdir/$layer_prefix-env-path" ]; then
+            IFS= read -r layer_env_path < "$tdir/$layer_prefix-env-path" || true
+        fi
+        if [ -f "$tdir/$layer_prefix-old-version-path" ]; then
+            IFS= read -r layer_old_version_path < "$tdir/$layer_prefix-old-version-path" || true
+        fi
+        [ -n "$layer_env_path" ] && [ -n "$layer_old_version_path" ] || continue
+        { [ -e "$layer_old_version_path" ] || [ -L "$layer_old_version_path" ]; } || continue
+        rm -rf -- "$layer_env_path" 2>/dev/null || true
+        mkdir -p -- "$(dirname -- "$layer_env_path")" 2>/dev/null || true
+        if ! mv -f -- "$layer_old_version_path" "$layer_env_path" 2>/dev/null; then
+            if [ -n "$restore_failed" ]; then
+                printf '%s\n' "$layer_env_path" >> "$restore_failed" 2>/dev/null || true
+            fi
+        else
+            rmdir -- "$(dirname -- "$layer_old_version_path")" 2>/dev/null || true
+        fi
+    done
 
     # 5. 新装时包目录整个删除：base 包初始化会往里解压 rootfs，这些文件不在
     #    created 清单里，只靠清单删不干净。
@@ -1665,6 +1970,8 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     local predeps="${10}" provides="${11}" conflicts="${12}" breaks="${13}"
     local replaces="${14}" recommends="${15}" suggests="${16}"
     local staging="" listfile="" violations is_base=0 old_version=""
+    local base_old_gen="" base_use_count=0 base_prepared=0 base_can_init=0
+    local is_addon=0 addon_old_gen="" addon_use_count=0 addon_prepared=0
     local pkgdir dbdir sha=""
     # EXIT trap 执行时函数的 local 变量已经失效，staging 路径必须放在全局变量里，
     # 否则事务开始前就失败（路径检查/空间预检）时 staging 删不掉。
@@ -1732,11 +2039,68 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     _apm_txn_begin "$pkg" "$staging" "$listfile" || return 1
 
     pkgdir="$(apm_pkg_root "$pkg")"
+    if [ "$is_base" = "0" ] &&
+       { [ -d "$staging/var/lib/apm/$pkg/files/core" ] || [ -f "$pkgdir/files/core-gen" ]; } &&
+       _apm_pkg_is_addon "$pkg" "$staging"; then
+        is_addon=1
+    fi
     # 新装但包目录已经存在：只可能是上次失败留下的残留（数据库里没有记录）。
     # 整体挪进事务备份，安装成功后随事务一起删掉；失败则原样恢复。
     if [ "$mode" = "install" ] && [ -d "$pkgdir" ]; then
         log.warn "$(printf "$(apm_t "%s: 检测到上次安装失败留下的目录，先清理再安装" "%s: found a directory left by a previous failed install; cleaning it up first")" "$pkg")"
         _apm_txn_backup_path "$pkgdir" || return 1
+    fi
+
+    if [ "$is_base" = "1" ]; then
+        if [ "$mode" = "install" ]; then
+            base_prepared=1
+        elif [ "$(id -u)" = "0" ] &&
+             { [ -z "$APM_ROOT" ] || [ "${APM_BASE_INIT_FORCE:-0}" = "1" ]; }; then
+            base_can_init=1
+        fi
+        # base 升级：旧 rootfs 在合并新包文件之前就改名进事务备份。这样正在
+        # 运行的应用保留旧目录的 inode，新版本则写到原来的 files/ace-env；
+        # 更新不再因为旧应用占用而阻塞，旧树等引用全部结束后再回收。
+        if [ "$mode" != "install" ] &&
+           { [ -e "$pkgdir/files/ace-env" ] || [ -L "$pkgdir/files/ace-env" ]; } &&
+           { [ "$base_can_init" = "1" ] ||
+             [ -d "$staging/var/lib/apm/$pkg/files/ace-env" ]; }; then
+            base_prepared=1
+            base_old_gen="$(apm_base_current_gen "$pkg")"
+            if [ -z "$base_old_gen" ]; then
+                base_old_gen="$(_apm_base_new_gen_id "${old_version:-legacy}")"
+            fi
+            base_use_count="$(_apm_base_active_use_count "$pkg" "$pkgdir/files/ace-env" "$base_old_gen")"
+            case "$base_use_count" in '' | *[!0-9]*) base_use_count=0 ;; esac
+            if [ "$base_use_count" -gt 0 ]; then
+                log.warn "$(printf "$(apm_t "检测到旧 base %s 仍被 %s 个运行中的应用使用；升级会继续，旧版本将保留到应用退出" "Old base %s is still in use by %s running application(s); the upgrade will continue and the old version will be kept until they exit")" "$pkg" "$base_use_count")"
+            fi
+            _apm_txn_backup_path "$pkgdir/files/ace-env" || return 1
+        fi
+        log.debug "base $pkg: mode=$mode can_init=$base_can_init prepared=$base_prepared old_gen=${base_old_gen:-none} staging_rootfs=$([ -d "$staging/var/lib/apm/$pkg/files/ace-env" ] && echo yes || echo no)"
+    fi
+
+    # addon 也是只读 lowerdir（files/core）。和 base 一样，升级前把旧 core
+    # 改名保留，正在运行的 fuse-overlayfs 继续通过已经打开的 fd 读旧树。
+    if [ "$is_addon" = "1" ]; then
+        if [ "$mode" = "install" ]; then
+            addon_prepared=1
+        elif [ -d "$staging/var/lib/apm/$pkg/files/core" ]; then
+            addon_prepared=1
+            if [ -e "$pkgdir/files/core" ] || [ -L "$pkgdir/files/core" ]; then
+                addon_old_gen="$(apm_addon_current_gen "$pkg")"
+                if [ -z "$addon_old_gen" ]; then
+                    addon_old_gen="$(_apm_base_new_gen_id "${old_version:-legacy}")"
+                fi
+                addon_use_count="$(_apm_base_active_use_count "$pkg" "$pkgdir/files/core" "$addon_old_gen")"
+                case "$addon_use_count" in '' | *[!0-9]*) addon_use_count=0 ;; esac
+                if [ "$addon_use_count" -gt 0 ]; then
+                    log.warn "$(printf "$(apm_t "检测到旧 addon %s 仍被 %s 个运行中的应用使用；升级会继续，旧版本将保留到应用退出" "Old addon %s is still in use by %s running application(s); the upgrade will continue and the old version will be kept until they exit")" "$pkg" "$addon_use_count")"
+                fi
+                _apm_txn_backup_path "$pkgdir/files/core" || return 1
+            fi
+        fi
+        log.debug "addon $pkg: mode=$mode prepared=$addon_prepared old_gen=${addon_old_gen:-none}"
     fi
 
     _apm_apply_staging "$staging" || {
@@ -1752,12 +2116,7 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
     fi
 
     if [ "$is_base" = "1" ]; then
-        # base 升级会在 ace-init 里整体重新解压 rootfs：先把旧 rootfs 挪进事务
-        # 备份（同一文件系统内只是改名），失败时能原样换回来；顺带避免旧 rootfs
-        # 里被新版删掉的文件永远留在磁盘上。
-        if [ "$mode" != "install" ] && [ -d "$pkgdir/files/ace-env" ]; then
-            _apm_txn_backup_path "$pkgdir/files/ace-env" || return 1
-        fi
+        # base 包里的 ace-init 仍按原路径解压/初始化新 rootfs。
         apm_base_init "$pkg" || return 1
         apm_base_ensure_dirs "$pkg"
     fi
@@ -1799,6 +2158,13 @@ _apm_install_deb_transaction() { # deb 包名 auto mode force_outside 版本 架
         log.error "$(apm_t "$pkg: 写入数据库失败" "$pkg: failed to write database")"
         return 1
     }
+
+    if [ "$is_base" = "1" ] && [ "$base_prepared" = "1" ]; then
+        _apm_base_version_finalize "$pkg" "$base_old_gen" || return 1
+    fi
+    if [ "$is_addon" = "1" ] && [ "$addon_prepared" = "1" ]; then
+        _apm_addon_version_finalize "$pkg" "$addon_old_gen" || return 1
+    fi
 
     _apm_txn_commit || return 1
     _apm_history_record "$mode" "$pkg" "$old_version" "$version"
@@ -2664,6 +3030,7 @@ apm_cmd_install() {
         trap - EXIT
     fi
     [ "$any_failed" = "0" ] || return 1
+    apm_base_versions_gc
     apm_run_triggers
     apm_cache_prune
     return 0
@@ -2824,6 +3191,7 @@ _apm_remove_leftover() { # 包名
         log.error "$(printf "$(apm_t "%s: 无法删除残留目录 %s" "%s: cannot remove leftover directory %s")" "$pkg" "$pkgdir")"
         return 1
     fi
+    rm -rf -- "$(apm_base_lease_root)/$pkg" 2>/dev/null || true
     # addons 登记文件名形如 50-<包名>，按名字清掉
     for d in "$APM_ROOT"/var/lib/apm/*/info_layer_addons.d; do
         [ -d "$d" ] || continue
@@ -2924,6 +3292,7 @@ apm_remove_pkg() { # 包名 [force]
 
     # 包目录里的未跟踪内容（base rootfs、应用运行期写入）整体删除
     rm -rf -- "$pkgdir"
+    rm -rf -- "$(apm_base_lease_root)/$pkg" 2>/dev/null || true
     local legacy_link="${APM_ROOT}/var/lib/apm/apm/files/ace-env/var/lib/apm/${pkg}"
     [ -L "$legacy_link" ] && rm -f -- "$legacy_link" 2>/dev/null || true
 
@@ -3024,6 +3393,7 @@ apm_cmd_remove() {
     fi
     trap - EXIT
     [ "$any_failed" = "0" ] || return 1
+    apm_base_versions_gc
     apm_run_triggers remove
     return 0
 }
@@ -3038,8 +3408,23 @@ apm_cmd_remove() {
 # 普通 `apm autoremove` 只提示；显式 `autoremove --bases` 才删除。
 # ---------------------------------------------------------------------------
 _apm_base_in_use() { # 包名
-    command -v mount >/dev/null 2>&1 || return 1
-    mount 2>/dev/null | grep -Fq -- "$APM_STATE_DIR/$1/files/ace-env"
+    local pkg="$1" pkgdir rootfs version_dir gen
+    pkgdir="$(apm_pkg_root "$pkg")"
+    rootfs="$pkgdir/files/ace-env"
+    if [ -d "$rootfs" ]; then
+        gen="$(apm_base_current_gen "$pkg")"
+        if [ "$(_apm_base_active_use_count "$pkg" "$rootfs" "$gen")" -gt 0 ] 2>/dev/null; then
+            return 0
+        fi
+    fi
+    for version_dir in "$pkgdir/files/ace-env-versions"/*; do
+        [ -d "$version_dir" ] || continue
+        gen="${version_dir##*/}"
+        if [ "$(_apm_base_active_use_count "$pkg" "$version_dir" "$gen")" -gt 0 ] 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 apm_base_unused() {
@@ -3246,6 +3631,7 @@ apm_cmd_autoremove() {
 
     apm_run_triggers
     [ "$any_failed" = "0" ] || return 1
+    apm_base_versions_gc
     apm_cache_prune
     return 0
 }
@@ -3403,6 +3789,7 @@ apm_cmd_upgrade() {
             trap - EXIT
         fi
     fi
+    apm_base_versions_gc
     apm_run_triggers
     apm_cache_prune
     return 0
@@ -3923,6 +4310,18 @@ apm_cmd_clean() {
         done
     fi
     log.info "$(apm_t "已清理 $n 个缓存文件" "Cleaned $n cached file(s)")"
+    apm_base_versions_gc
+}
+
+apm_cmd_gc() {
+    apm_require_root
+    apm_lock || return 1
+    apm_state_init
+    # gc 也会恢复被强杀/断电打断的事务，再回收旧 base 版本并用缓存上限清理缓存。
+    apm_txn_recover
+    apm_base_versions_gc
+    apm_cache_prune
+    return 0
 }
 
 # ---------------------------------------------------------------------------

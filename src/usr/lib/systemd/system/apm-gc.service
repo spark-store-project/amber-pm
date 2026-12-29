@@ -1,0 +1,10 @@
+[Unit]
+Description=APM garbage collection
+After=local-fs.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+ExecStart=/usr/bin/apm gc
+Nice=19
+IOSchedulingClass=idle

@@ -53,13 +53,16 @@ Usage:
   show <包>...           展示包信息
   run <包> [路径] [参数...]    在包环境中运行命令（可指定容器内路径）
   launch <包> [参数...]       通过应用启动器启动软件包
+  ps                     列出正在运行的 APM 实例（需要 systemd 用户实例）
+  stop <ID|包名>         优雅停止 APM 实例
+  kill [-s 信号] <ID|包名>  向 APM 实例发送信号（默认 SIGTERM）
 
   -h, --help        显示此帮助
   --help-all        显示完整帮助（含更多高级命令）
   -v, --version     展示APM版本号
 ```
 
-`apm --help-all` 可查看高级命令（reinstall、autoremove、hold、download、repack、clean、migrate、debug、sandbox-run/bwrap-run、ssinstall/ssaudit、彩蛋等）。
+`apm --help-all` 可查看高级命令（reinstall、autoremove、hold、download、repack、clean、gc、migrate、debug、sandbox-run/bwrap-run、ssinstall/ssaudit、彩蛋等）。`ps`/`stop`/`kill` 需要 systemd 用户实例；没有时这些命令不会出现在帮助中，也不能使用。
 
 ### 原生包管理（2.0.0+）
 
@@ -109,6 +112,8 @@ APM_DISK_CHECK=1
 APM_LOCK_TIMEOUT=0
 # 操作历史最多保留的条数（0=不限制）
 APM_HISTORY_MAX_LINES=10000
+# 0=禁用 systemd 用户 scope 的实例生命周期管理（ps/stop/kill 不可用）
+APM_LIFECYCLE=auto
 ```
 
 - `KEY=VALUE` 格式，一行一个，`#` 开头为注释；只接受上述白名单键，不执行代码。
@@ -137,6 +142,15 @@ APM_HISTORY_MAX_LINES=10000
 - 作为依赖自动安装的 base 在没人依赖时，普通 `apm autoremove` 就会回收；
   `apm autoremove --bases` 额外回收手动安装（Auto=0）且没有被任何已安装包引用的
   base（检查 Depends、应用 info、addons 注册和运行中的 overlay）。
+- base 和 addon 升级采用固定版本保留，不因为旧版本仍被运行中的应用使用而阻塞更新：
+  当前 rootfs/core 仍在原路径，旧版本保留在
+  `/var/lib/apm/<包名>/files/ace-env-versions/<generation>/` 或
+  `files/core-versions/<generation>/`。运行中的 `fuse-overlayfs` 通过已经打开的
+  directory fd 继续读旧树，新启动的实例使用新版本。升级时检测到旧版本仍被使用时
+  只输出 WARN。旧版本由 `apm gc` 回收：较新的运行时把 generation 的共享 `flock`
+  继承给 `fuse-overlayfs`，`gc` 尝试独占锁；旧版 APM 启动的 daemon 通过 `/proc`
+  中的 fd 兜底识别。`apm gc` 会在安装/升级/卸载、`apm clean` 以及
+  `apm-gc.timer`（开机后及每 6 小时）中运行。
 - 依赖关系支持 `Provides` 虚拟包、`Conflicts`/`Breaks` 冲突检查、`Pre-Depends`；
   `Recommends` 默认自动安装，可用 `--no-install-recommends` 关闭；`apm check`
   检查已安装包的依赖/冲突并报告缺失的推荐包。推荐包在硬依赖安装完成后单独处理，
@@ -221,6 +235,30 @@ apm run <包名> bash -c 'ls / | head -n 5'
 `apm run <包名>` 不带命令时会转去调用 `apm launch`。命令的退出码会原样作为 `apm` 的退出码返回。
 
 同一软件包的多个实例共享同一个容器根文件系统（例如重复点击应用图标、或上一个实例还没退出时再次启动）：第二个实例会直接复用已有挂载，不会重复挂载或互相卸载，容器内的写入对彼此可见；最后一个实例退出时才卸载。直接对 base 包（如 `apm run amber-pm-trixie /bin/bash`）执行命令时，写入只会落在临时可写层，退出后丢弃。
+
+### 运行实例管理
+
+在存在 systemd 用户实例的环境里，`apm run` 会把应用放进一个临时的 systemd
+scope（只包含应用进程，APM 自己的 overlay supervisor 留在 scope 外），并记录
+实例信息。这样可以查看和终止整个应用进程树：
+
+```bash
+apm ps
+apm stop <实例ID|包名>
+apm kill [-s 信号] <实例ID|包名>   # 默认 SIGTERM；-9 为 SIGKILL
+```
+
+- `apm ps` 显示实例 ID、包名、systemd 状态、首个 PID、进程数、启动时间。
+- `ps`/`stop`/`kill` 操作的是当前用户的 systemd 用户实例，请以启动应用的用户
+  身份运行（不要加 `sudo`）。
+- `apm stop` 使用 `systemctl --user stop` 优雅停止；15 秒内未退出会由 systemd
+  发送 SIGKILL。`apm kill` 向该 scope 的所有进程发送指定信号。
+- 目标可以是实例 ID、scope 名或包名；包名会匹配该包的所有运行实例。
+- 应用主进程退出后如果 scope 里仍有后台子进程，`apm run` 不会卸载 overlay，
+  直到 scope 为空或用 `stop`/`kill` 结束。
+- 没有可用的 systemd 用户实例时，不提供 `ps`/`stop`/`kill`，`apm run` 保持
+  原有的直接启动方式，不记录实例、不做 `/proc` 降级。可用
+  `APM_LIFECYCLE=0`（或 `/etc/apm/apm.conf`）关闭生命周期管理。
 
 容器内的 `apm` 是通过 `host-spawn` 调用主机 APM 的包装，会在 stderr 打印 `WARN`；
 它操作的是主机环境，不是容器内的包管理器。
@@ -340,6 +378,12 @@ bash tests/run-quoting-test.sh
 
 # 原生包管理（本地假仓库：安装/升级/卸载/addons/路径安全/迁移/ssinstall 等）
 bash tests/native-pkg-test.sh
+
+# base/addon 固定版本、延迟删除与 apm gc
+bash tests/base-version-test.sh
+
+# 运行实例生命周期（假 systemctl：ps/stop/kill、元数据与无 systemd 分支）
+bash tests/lifecycle-test.sh
 
 # 隐藏的 `apm cli config` 用户运行时接口
 bash tests/cli-config-test.sh

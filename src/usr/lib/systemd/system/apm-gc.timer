@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic APM garbage collection
+
+[Timer]
+Unit=apm-gc.service
+OnBootSec=3min
+OnUnitActiveSec=6h
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

@@ -32,6 +32,22 @@ _apm_all_pkgs() {
     _apm_installed_pkgs
 }
 
+# 正在运行的 APM 实例：输出实例 ID 与包名（供 stop/kill 补全）
+_apm_running_instances() {
+    local base_dir="${XDG_RUNTIME_DIR:-}"
+    local f id pkg
+    if [ -z "$base_dir" ]; then
+        base_dir="/run/user/$(id -u)"
+    fi
+    for f in "$base_dir/apm/instances"/*.meta; do
+        [ -f "$f" ] || continue
+        id="$(awk -F= '$1 == "id" { print $2; exit }' "$f" 2>/dev/null)"
+        pkg="$(awk -F= '$1 == "package" { print $2; exit }' "$f" 2>/dev/null)"
+        [ -n "$id" ] && printf '%s\n' "$id"
+        [ -n "$pkg" ] && printf '%s\n' "$pkg"
+    done | sort -u
+}
+
 # apm cli 子命令及其选项/包名补全
 _apm_cli() { # cur cword words...
     local cur="$1" cword="$2"
@@ -97,7 +113,7 @@ _apm()
     local cur prev words cword
     _init_completion || return
 
-    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends check log history download repack clean migrate debug launch run sandbox-run bwrap-run ssinstall ssaudit cli amber xmp360 bronya snowflake help"
+    local commands="install reinstall remove purge autoremove autopurge update upgrade full-upgrade hold unhold list search show policy depends rdepends check log history download repack clean gc migrate debug launch run ps stop kill sandbox-run bwrap-run ssinstall ssaudit cli amber xmp360 bronya snowflake help"
 
     if [ "$cword" -eq 0 ] || [ "$cword" -eq 1 ]; then
         if [[ "$cur" == -* ]]; then
@@ -135,6 +151,12 @@ _apm()
             repack)
                 COMPREPLY=( $(compgen -W "-o --output" -- "$cur") )
                 ;;
+            stop | ps)
+                COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
+                ;;
+            kill)
+                COMPREPLY=( $(compgen -W "-s --signal -9 -h --help" -- "$cur") )
+                ;;
         esac
         return 0
     fi
@@ -168,6 +190,13 @@ _apm()
         launch)
             if [ "$cword" -eq 2 ]; then
                 COMPREPLY=( $(compgen -W "$(_apm_installed_pkgs)" -- "$cur") )
+            fi
+            ;;
+        stop | kill)
+            if [ "$prev" = "-s" ] || [ "$prev" = "--signal" ]; then
+                COMPREPLY=( $(compgen -W "SIGTERM SIGKILL" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "$(_apm_running_instances)" -- "$cur") )
             fi
             ;;
         run | sandbox-run | bwrap-run)

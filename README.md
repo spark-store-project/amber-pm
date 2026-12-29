@@ -66,13 +66,16 @@ Commands:
   show <pkg>...             Show package information
   run <package> [EXEC_PATH] [args...]  Run a command inside a package environment
   launch <package> [args...]           Launch a package via its app launcher
+  ps                      List running APM instances (requires a systemd user instance)
+  stop <ID|pkg>           Gracefully stop an APM instance
+  kill [-s SIGNAL] <ID|pkg>  Send a signal to an APM instance (default SIGTERM)
 
   -h, --help        Show this help
   --help-all        Show full help (all other commands)
   -v, --version     Show APM version
 ```
 
-Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, repack, clean, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs).
+Run `apm --help-all` for advanced commands (reinstall, autoremove, hold, download, repack, clean, gc, migrate, debug, sandbox-run/bwrap-run, ssinstall/ssaudit, Easter eggs). `ps`/`stop`/`kill` require a systemd user instance and are not listed or available without one.
 
 ### Native package management (2.0.0+)
 
@@ -131,6 +134,8 @@ APM_DISK_CHECK=1
 APM_LOCK_TIMEOUT=0
 # maximum entries kept in the operation history (0 = unlimited)
 APM_HISTORY_MAX_LINES=10000
+# 0 = disable systemd-user-scope lifecycle management (ps/stop/kill unavailable)
+APM_LIFECYCLE=auto
 ```
 
 - `KEY=VALUE`, one per line, `#` starts a comment; only the keys above are
@@ -169,6 +174,18 @@ APM_HISTORY_MAX_LINES=10000
   reclaims manually installed (Auto=0) bases that no installed package
   references (checks Depends, app `info`, addon registrations and running
   overlays).
+- Base and addon upgrades keep fixed generations instead of blocking when the
+  old version is still in use: the current rootfs/core stays at its original
+  path, while the old copy is retained under
+  `/var/lib/apm/<pkg>/files/ace-env-versions/<generation>/` or
+  `files/core-versions/<generation>/`. Running `fuse-overlayfs` processes keep
+  reading the old tree through their already-open directory fd; new instances
+  use the new version. Upgrading while an old version is in use only prints a
+  WARN. Old generations are reclaimed by `apm gc`: newer runtimes pass a shared
+  `flock` lease to `fuse-overlayfs`, which `gc` probes with an exclusive lock;
+  daemons started by older APM versions are detected through their `/proc` fds.
+  `apm gc` runs on install/upgrade/remove, on `apm clean`, and via
+  `apm-gc.timer` (after boot and every 6 hours).
 - Relationship metadata supports `Provides` virtual packages,
   `Conflicts`/`Breaks` checks and `Pre-Depends`; `Recommends` are installed by
   default (`--no-install-recommends` disables them). `apm check` verifies
@@ -295,6 +312,35 @@ first; the mount is unmounted only when the last instance exits. Running a
 command directly in a base package (for example
 `apm run amber-pm-trixie /bin/bash`) uses a temporary writable layer that is
 discarded on exit.
+
+### Running instance management
+
+When a systemd user instance is available, `apm run` places the application in a
+transient systemd scope (only the application processes; APM's overlay supervisor
+stays outside the scope) and records instance metadata:
+
+```bash
+apm ps
+apm stop <INSTANCE_ID|PACKAGE>
+apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE>   # default SIGTERM; -9 is SIGKILL
+```
+
+- `apm ps` shows the instance ID, package, systemd state, first PID, process
+  count and start time.
+- `ps`/`stop`/`kill` operate on the current user's systemd user instance; run
+  them as the user who launched the application (do not use `sudo`).
+- `apm stop` uses `systemctl --user stop`; systemd sends SIGKILL after 15 seconds
+  if the application does not exit. `apm kill` sends the chosen signal to all
+  processes in the scope.
+- Targets may be an instance ID, a scope name, or a package name; a package name
+  matches all running instances of that package.
+- If the application's main process exits while background children remain in
+  the scope, `apm run` keeps the overlay mounted until the scope is empty or
+  `stop`/`kill` ends it.
+- Without a usable systemd user instance, `ps`/`stop`/`kill` are not provided
+  and `apm run` keeps launching directly without instance tracking (no `/proc`
+  fallback). Set `APM_LIFECYCLE=0` (or use `/etc/apm/apm.conf`) to disable
+  lifecycle management.
 
 Inside a container, `apm` is a wrapper that calls the host APM through
 `host-spawn`, prints a `WARN` to stderr, and therefore operates on the host
@@ -426,6 +472,12 @@ bash tests/run-quoting-test.sh
 # Native package management (local fake repo: install/upgrade/remove/addons/
 # path safety/migration/ssinstall, etc.)
 bash tests/native-pkg-test.sh
+
+# Fixed base/addon generations, deferred deletion, and apm gc
+bash tests/base-version-test.sh
+
+# Running-instance lifecycle (fake systemctl: ps/stop/kill, metadata, no-systemd)
+bash tests/lifecycle-test.sh
 
 # Hidden `apm cli config` user-runtime API
 bash tests/cli-config-test.sh

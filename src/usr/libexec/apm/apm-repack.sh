@@ -131,10 +131,17 @@ _apm_repack_collect_members() { # 包名 列表文件 base(0/1)
         # 解压出来的 rootfs 会重新压成 files/ace-env.tar.xz，不能再把目录本身打进去
         ( cd "$APM_ROOT" && find "var/lib/apm/$pkg" -mindepth 1 \
             \( -path "var/lib/apm/$pkg/files/ace-env" \
-               -o -path "var/lib/apm/$pkg/files/ace-env.tar.xz" \) -prune \
+               -o -path "var/lib/apm/$pkg/files/ace-env.tar.xz" \
+               -o -path "var/lib/apm/$pkg/files/ace-env-gen" \
+               -o -path "var/lib/apm/$pkg/files/ace-env-versions" \
+               -o -path "var/lib/apm/$pkg/files/core-gen" \
+               -o -path "var/lib/apm/$pkg/files/core-versions" \) -prune \
             -o -print0 ) >> "$list" || return 1
     else
-        ( cd "$APM_ROOT" && find "var/lib/apm/$pkg" -mindepth 1 -print0 ) >> "$list" || return 1
+        ( cd "$APM_ROOT" && find "var/lib/apm/$pkg" -mindepth 1 \
+            \( -path "var/lib/apm/$pkg/files/core-gen" \
+               -o -path "var/lib/apm/$pkg/files/core-versions" \) -prune \
+            -o -print0 ) >> "$list" || return 1
     fi
 
     # 包目录之外的文件（addons 登记、--force-outside-paths 安装的路径）

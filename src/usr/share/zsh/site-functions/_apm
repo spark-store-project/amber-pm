@@ -33,6 +33,22 @@ _apm_all_pkgs() {
     fi
 }
 
+# 正在运行的 APM 实例：输出实例 ID 与包名（供 stop/kill 补全）
+_apm_running_instances() {
+    local base_dir="${XDG_RUNTIME_DIR:-}"
+    local f id pkg
+    if [[ -z $base_dir ]]; then
+        base_dir="/run/user/$(id -u)"
+    fi
+    for f in "$base_dir/apm/instances"/*.meta; do
+        [[ -f $f ]] || continue
+        id="$(awk -F= '$1 == "id" { print $2; exit }' "$f" 2>/dev/null)"
+        pkg="$(awk -F= '$1 == "package" { print $2; exit }' "$f" 2>/dev/null)"
+        [[ -n $id ]] && print -r -- "$id"
+        [[ -n $pkg ]] && print -r -- "$pkg"
+    done | sort -u
+}
+
 local -a commands
 commands=(
     'install:安装软件包（支持本地 .deb）'
@@ -58,10 +74,14 @@ commands=(
     'download:下载软件包到当前目录'
     'repack:把已安装的包重新打包为 .deb（类似 dpkg-repack）'
     'clean:清理下载缓存'
+    'gc:回收旧 base 版本'
     'migrate:从旧版管理环境迁移'
     'debug:打印主机与 APM 调试信息'
     'launch:启动软件包'
     'run:运行软件包内的命令'
+    'ps:列出正在运行的 APM 实例'
+    'stop:优雅停止 APM 实例'
+    'kill:向 APM 实例发送信号'
     'sandbox-run:主目录沙箱化运行'
     'bwrap-run:使用 bwrap 运行'
     'ssinstall:本地安装星火包（校验失败拒绝）'
@@ -183,6 +203,12 @@ if [[ $cur == -* ]]; then
         repack)
             compadd -- -o --output
             ;;
+        ps | stop)
+            compadd -- -h --help
+            ;;
+        kill)
+            compadd -- -s --signal -9 -h --help
+            ;;
     esac
     return
 fi
@@ -223,6 +249,16 @@ case $cmd in
             (( ${#pkgs} )) && _describe 'installed package' pkgs
         fi
         ;;
+    ps)
+        ;;
+    stop | kill)
+        if [[ $prev == -s || $prev == --signal ]]; then
+            compadd -- SIGTERM SIGKILL
+        else
+            pkgs=("${(@f)$(_apm_running_instances)}")
+            (( ${#pkgs} )) && _describe 'running instance' pkgs
+        fi
+        ;;
     run | sandbox-run | bwrap-run)
         if (( CURRENT == 3 )); then
             pkgs=("${(@f)$(_apm_installed_pkgs)}")
@@ -231,7 +267,7 @@ case $cmd in
             _files
         fi
         ;;
-    search | list | update | upgrade | full-upgrade | clean | migrate | debug | help | amber | xmp360 | bronya | snowflake)
+    search | list | update | upgrade | full-upgrade | clean | gc | migrate | debug | help | amber | xmp360 | bronya | snowflake)
         ;;
     *)
         _files
