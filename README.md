@@ -28,11 +28,11 @@ convert applications built for those environments into APM packages.
 
 > APM automatically picks up the host's NVIDIA driver files, so NVIDIA
 > acceleration works without manual setup.
-> On Kirin 9000C (Maleoon 910) hosts, APM links the host's installed driver
-> stack into each base environment (requires gxde-hisi-9000c-gpu-compat);
-> bases with an incompatible ABI are skipped with a warning.
-> If a base was installed before gpu-compat, run
-> `sudo amber-pm-configure-maleoon910-host` to resync.
+> On Kirin 9000C (Maleoon 910) hosts, automatic driver syncing is disabled in
+> 2.2.0~alpha5 (the current Maleoon stack is not compatible with desktop OpenGL
+> apps such as Venera); the helper can still be run manually with
+> `sudo amber-pm-configure-maleoon910-host`, and incompatible bases are still
+> skipped with a warning.
 >
 > Source code lives in [src](src/).
 >

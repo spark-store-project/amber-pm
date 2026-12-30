@@ -4360,10 +4360,8 @@ apm_run_triggers() { # [remove]
         if [ "$mode" != "remove" ] && command -v amber-pm-configure-nvidia >/dev/null 2>&1; then
             amber-pm-configure-nvidia "$d" >/dev/null 2>&1 || true
         fi
-        if [ "$mode" != "remove" ] && command -v amber-pm-configure-maleoon910 >/dev/null 2>&1; then
-            # 保持 stderr 可见：ABI 不兼容的 base 会跳过并告警
-            amber-pm-configure-maleoon910 "$d" >/dev/null || true
-        fi
+        # 麒麟 9000C（Maleoon 910）自动驱动透传暂时关闭（2.2.0~alpha5）；
+        # 保留 amber-pm-configure-maleoon910 供手动兼容性测试。
     done
     return 0
 }

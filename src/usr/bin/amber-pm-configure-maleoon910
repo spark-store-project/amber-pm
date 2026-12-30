@@ -7,6 +7,8 @@
 # point to /host/... plus the standard GLVND/Vulkan JSON files. It does not set
 # LD_PRELOAD or LD_LIBRARY_PATH and does not replace the base Mesa libraries.
 #
+# NOTE: 2.2.0~alpha5 起 APM 不再自动触发本 helper；仅保留手动兼容性测试入口。
+#
 # usage:
 #   amber-pm-configure-maleoon910 <ace-env>
 #   amber-pm-configure-maleoon910 --all
@@ -48,8 +50,8 @@ info() {
 usage() {
     cat <<EOF
 用法: $(basename "$0") [选项]
-  <ace-env>    配置单个 APM base 环境（APM 触发钩子使用）
-  --all        配置所有 APM base 环境
+  <ace-env>    手动配置单个 APM base 环境
+  --all        手动配置所有 APM base 环境
   --status     显示 APM base 环境、ABI 与同步状态
 EOF
 }
