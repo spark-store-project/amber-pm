@@ -52,7 +52,8 @@ apm_db_installed() {
         [ -n "${_APM_DB_SNAP_PKGS[$1]:-}" ]
         return
     fi
-    [ -f "$(apm_db_pkg_dir "$1")/status" ]
+    # 热路径（list 等会遍历所有包）：不要用 $(apm_db_pkg_dir ...)，省掉 fork
+    [ -f "$APM_DB_DIR/$1/status" ]
 }
 
 apm_db_field() { # 包名 字段
@@ -62,7 +63,7 @@ apm_db_field() { # 包名 字段
         printf '%s\n' "${_APM_DB_SNAP_FIELDS[$1|$2]:-}"
         return 0
     fi
-    f="$(apm_db_pkg_dir "$1")/status"
+    f="$APM_DB_DIR/$1/status"
     [ -f "$f" ] || return 1
     awk -v k="$2" '
         index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }' "$f"

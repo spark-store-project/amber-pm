@@ -3843,6 +3843,9 @@ _apm_list_records() { # mode
     local mode="$1" repo have_index=0
     repo="$(apm_repo_dir_name)"
     [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] && have_index=1
+    # 批量取版本/架构先载入索引快照（一次解析整个 Packages），避免每个包重扫。
+    # 快照载入失败时保持未就绪，apm_repo_field 自动走逐包扫描。
+    [ "$have_index" = "1" ] && _apm_repo_index_versions_load 2>/dev/null || true
     if [ "$have_index" = "0" ] && [ "$mode" != "installed" ] && [ "$mode" != "manual" ]; then
         log.warn "$(apm_t "本地还没有仓库索引，仅列出已安装的软件包（sudo apm update 可获取索引）" "No local repository index; listing installed packages only (run sudo apm update to fetch the index)")"
     fi
@@ -3868,8 +3871,14 @@ _apm_list_records() { # mode
         fi
         cand=""
         if [ "$have_index" = "1" ]; then
-            cand="$(apm_repo_version "$name" 2>/dev/null)"
-            [ -n "$arch" ] || arch="$(apm_repo_arch "$name" 2>/dev/null)"
+            if [ "${_APM_IDX_SNAP_READY:-0}" = "1" ]; then
+                # 快照已载入：直接查数组，避免每个包两次命令替换（fork）
+                cand="${_APM_IDX_SNAP_VERSION[$name]:-}"
+                [ -n "$arch" ] || arch="${_APM_IDX_SNAP_ARCH[$name]:-}"
+            else
+                cand="$(apm_repo_version "$name" 2>/dev/null)"
+                [ -n "$arch" ] || arch="$(apm_repo_arch "$name" 2>/dev/null)"
+            fi
         fi
 
         upgradable="0"

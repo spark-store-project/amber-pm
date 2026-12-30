@@ -508,6 +508,14 @@ apm_repo_has_pkg() {
 apm_repo_field() { # pkg field [version]
     local pkg="$1" field="$2" want="${3:-}"
     [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 1
+    # 批量查询（list 等）会先载入版本/架构快照；这两个字段直接查表，
+    # 不必为每个包重扫整个 Packages。
+    if [ -z "$want" ] && [ "${_APM_IDX_SNAP_READY:-0}" = "1" ]; then
+        case "$field" in
+            Version) printf '%s\n' "${_APM_IDX_SNAP_VERSION[$pkg]:-}"; return 0 ;;
+            Architecture) printf '%s\n' "${_APM_IDX_SNAP_ARCH[$pkg]:-}"; return 0 ;;
+        esac
+    fi
     apm_repo_stanza "$pkg" "$want" | awk -v p="$pkg" -v f="$field" -v want="$want" '
         BEGIN { RS = ""; FS = "\n" }
         {
@@ -538,6 +546,115 @@ apm_repo_field() { # pkg field [version]
             print val
             exit
         }'
+}
+
+
+# ---------------------------------------------------------------------------
+# 索引快照
+#
+# apm list / apm cli list 会为上百个包查询候选版本与架构；每个包都扫描
+# 整个 Packages 时，时间会放大几百倍。批量查询前调用
+# _apm_repo_index_versions_load：一次 awk 扫描索引，只把每个包最高版本的
+# Version / Architecture 载入关联数组。快照只覆盖这两个字段，其余字段
+# 仍走 apm_repo_stanza 的逐包扫描，行为不变。
+# 索引文件被替换后（路径相同）需要重新载入：调用方重新 load 即可。
+# ---------------------------------------------------------------------------
+declare -gA _APM_IDX_SNAP_VERSION=()
+declare -gA _APM_IDX_SNAP_ARCH=()
+_APM_IDX_SNAP_READY=0
+_APM_IDX_SNAP_SRC=""
+
+_apm_repo_index_versions_load() {
+    [ -s "$APM_PACKAGES_FILE" ] && [ -r "$APM_PACKAGES_FILE" ] || return 1
+    if [ "$_APM_IDX_SNAP_READY" = "1" ] && [ "$_APM_IDX_SNAP_SRC" = "$APM_PACKAGES_FILE" ]; then
+        return 0
+    fi
+    _APM_IDX_SNAP_VERSION=()
+    _APM_IDX_SNAP_ARCH=()
+    local line pkg rest ver arch TAB=$'\t'
+    local -a lines=()
+    mapfile -t lines < <(_apm_repo_index_versions_awk)
+    for line in "${lines[@]}"; do
+        [ -n "$line" ] || continue
+        pkg="${line%%"$TAB"*}"
+        rest="${line#*"$TAB"}"
+        ver="${rest%%"$TAB"*}"
+        arch="${rest#*"$TAB"}"
+        _APM_IDX_SNAP_VERSION["$pkg"]="$ver"
+        _APM_IDX_SNAP_ARCH["$pkg"]="$arch"
+    done
+    _APM_IDX_SNAP_SRC="$APM_PACKAGES_FILE"
+    _APM_IDX_SNAP_READY=1
+    return 0
+}
+
+# 单次 awk 扫描索引：每个包按 Debian 版本序取最高版本，输出
+# "<包名><TAB><版本><TAB><架构>"。包名/版本里不会出现制表符。
+_apm_repo_index_versions_awk() {
+    awk -f /dev/stdin "$APM_PACKAGES_FILE" 2>/dev/null <<'APM_INDEX_VERSIONS_AWK'
+function ord(c,   i) {
+    if (!_ord_ready) { for (i = 1; i < 128; i++) _ordc[sprintf("%c", i)] = i; _ord_ready = 1 }
+    return _ordc[c]
+}
+function order(c) {
+    if (c == "") return 0
+    if (c ~ /[0-9]/) return 0
+    if (c ~ /[A-Za-z]/) return ord(c)
+    if (c == "~") return -1
+    return ord(c) + 256
+}
+function verrevcmp(s1, s2,   i, j, l1, l2, first, ac, bc, oa, ob) {
+    l1 = length(s1); l2 = length(s2); i = 1; j = 1
+    while (i <= l1 || j <= l2) {
+        first = 0
+        while ((i <= l1 && substr(s1, i, 1) !~ /[0-9]/) ||
+               (j <= l2 && substr(s2, j, 1) !~ /[0-9]/)) {
+            ac = (i <= l1) ? substr(s1, i, 1) : ""
+            bc = (j <= l2) ? substr(s2, j, 1) : ""
+            oa = order(ac); ob = order(bc)
+            if (oa != ob) return (oa < ob) ? -1 : 1
+            i++; j++
+        }
+        while (i <= l1 && substr(s1, i, 1) == "0") i++
+        while (j <= l2 && substr(s2, j, 1) == "0") j++
+        while (i <= l1 && j <= l2 &&
+               substr(s1, i, 1) ~ /[0-9]/ && substr(s2, j, 1) ~ /[0-9]/) {
+            if (first == 0) first = ord(substr(s1, i, 1)) - ord(substr(s2, j, 1))
+            i++; j++
+        }
+        if (i <= l1 && substr(s1, i, 1) ~ /[0-9]/) return 1
+        if (j <= l2 && substr(s2, j, 1) ~ /[0-9]/) return -1
+        if (first != 0) return (first < 0) ? -1 : 1
+    }
+    return 0
+}
+function vercmp(a, b,   s1, s2, i, ae, be, au, bu, arev, brev, r) {
+    s1 = a; s2 = b; ae = 0; be = 0
+    if (match(s1, /^[0-9]+:/)) { ae = substr(s1, 1, RLENGTH - 1) + 0; s1 = substr(s1, RLENGTH + 1) }
+    if (match(s2, /^[0-9]+:/)) { be = substr(s2, 1, RLENGTH - 1) + 0; s2 = substr(s2, RLENGTH + 1) }
+    au = s1; arev = ""
+    for (i = length(s1); i > 0; i--) if (substr(s1, i, 1) == "-") { au = substr(s1, 1, i - 1); arev = substr(s1, i + 1); break }
+    bu = s2; brev = ""
+    for (i = length(s2); i > 0; i--) if (substr(s2, i, 1) == "-") { bu = substr(s2, 1, i - 1); brev = substr(s2, i + 1); break }
+    if (ae != be) return (ae < be) ? -1 : 1
+    r = verrevcmp(au, bu); if (r != 0) return r
+    return verrevcmp(arev, brev)
+}
+BEGIN { RS = ""; FS = "\n" }
+{
+    name = ""; ver = ""; arch = ""
+    for (i = 1; i <= NF; i++) {
+        if (name == "" && $i ~ /^Package: /) name = substr($i, 10)
+        else if (ver == "" && $i ~ /^Version: /) ver = substr($i, 10)
+        else if (arch == "" && $i ~ /^Architecture: /) arch = substr($i, 15)
+    }
+    if (name == "" || ver == "") next
+    if (name in best && vercmp(ver, best[name]) != 1) next
+    best[name] = ver
+    arch_of[name] = arch
+}
+END { for (name in best) printf "%s\t%s\t%s\n", name, best[name], arch_of[name] }
+APM_INDEX_VERSIONS_AWK
 }
 
 # 某包在索引中是否存在指定版本
