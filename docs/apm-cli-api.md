@@ -6,13 +6,13 @@
 apm --help-cli
 ```
 
-查看入口说明。本文描述机器可读查询接口、配置格式、层级/挂载全景图和
-`apm cli config` 子命令。
+查看入口说明。本文描述机器可读查询接口、运行实例生命周期命令、配置格式、
+层级/挂载全景图和 `apm cli config` 子命令。
 
-## 查询接口（机器可读）
+## 机器可读接口
 
 外部 GUI/脚本不要解析 `apm list/search/show` 等面向人类的输出；这些命令的
-排版、颜色和语言都可能变化。对接请使用 `apm cli` 下的查询命令：
+排版、颜色和语言都可能变化。对接请使用 `apm cli` 下的命令：
 
 ```text
 apm cli capabilities
@@ -20,19 +20,25 @@ apm cli list [--installed|--upgradable|--manual-installed|--all] [--json]
 apm cli show <包名>... [--json]
 apm cli search <关键词>... [--json]
 apm cli entries <包名>... [--json]
+apm cli ps [--json]
+apm cli stop <实例ID|包名|scope>... [--json]
+apm cli kill [-s 信号] <实例ID|包名|scope>... [--json]
 ```
 
 约定：
 
-- 查询命令默认输出 JSON，`--json` 可省略或显式指定；stdout 只包含 JSON，
+- 命令默认输出 JSON，`--json` 可省略或显式指定；stdout 只包含 JSON，
   日志/警告/错误走 stderr，且不包含终端颜色；
 - 所有 JSON 顶层都有 `schema` 字段（当前为 `1`），成功返回 0，参数或
-  查询失败返回非零；
+  操作失败返回非零；
 - `capabilities` 返回 `apm_version` 和可用 `commands`，调用方可据此做能力
   探测；旧版 APM 不支持某条 `apm cli` 命令时，调用方应降级到旧的解析方式，
   不要直接假定接口存在；
 - `apm launch`、`apm download --print-uris`、`apm ssinstall` 仍是脚本可用的
   稳定操作命令；它们的状态在退出码，stdout 只保留必要的数据。
+- `ps`/`stop`/`kill` 通过当前用户的 systemd 用户实例管理运行实例；没有可用
+  systemd 用户实例时返回非零，不做 `/proc` 降级。`stop`/`kill` 支持多个目标，
+  包名会匹配该包的全部运行实例。
 
 ### `apm cli list`
 
@@ -102,6 +108,98 @@ apm cli entries <包名>... [--json]
   ]
 }
 ```
+
+### `apm cli ps`
+
+返回当前用户仍在运行的 APM 实例；没有 user systemd 时返回非零，不提供
+`/proc` 扫描降级。典型输出：
+
+```json
+{
+  "schema": 1,
+  "command": "ps",
+  "instances": [
+    {
+      "id": "4b363284",
+      "package": "amber-pm-trixie",
+      "scope": "apm-4b363284.scope",
+      "state": "active",
+      "pid": 424165,
+      "pids": [424165, 424173],
+      "processes": 2,
+      "started": 1798595767,
+      "started_at": "2026-12-30 09:56:07",
+      "command": "/bin/bash -c sleep\\ 120"
+    }
+  ]
+}
+```
+
+`pid` 是首个进程，`pids` 是当前 scope 内已知进程，`processes` 是进程数；
+没有可用 PID 时 `pid` 为 `null`、`pids` 为空数组。`started` 是 Unix 秒，
+`started_at` 是本地时间显示。`command` 是启动指令，按 shell 引号转义；
+旧版 APM 启动、元数据中没有该字段的实例为 `null`。
+
+### `apm cli stop`
+
+停止一个或多个运行实例，等价于 `apm stop`。目标可以是实例 ID、scope 名
+或包名；包名会匹配该包的全部运行实例，多个目标可以一起传入：
+
+```bash
+apm cli stop 4b363284
+apm cli stop amber-pm-trixie
+```
+
+动作完成后输出每个实例的结果：
+
+```json
+{
+  "schema": 1,
+  "command": "stop",
+  "results": [
+    {
+      "id": "4b363284",
+      "package": "amber-pm-trixie",
+      "scope": "apm-4b363284.scope",
+      "success": true
+    }
+  ]
+}
+```
+
+`stop` 通过 `systemctl --user stop` 停止整个 scope；应用 15 秒内未退出时由
+systemd 发 SIGKILL。某个实例停止失败时仍会输出其余结果，但进程返回非零。
+
+### `apm cli kill`
+
+向一个或多个运行实例发送信号，等价于 `apm kill`。默认 `SIGTERM`，可用
+`-s`/`--signal` 指定信号；`-9` 等价于 `SIGKILL`：
+
+```bash
+apm cli kill -9 4b363284
+apm cli kill --signal=TERM amber-pm-trixie
+```
+
+完成输出的 `results` 结构和 `stop` 相同，信号放在顶层：
+
+```json
+{
+  "schema": 1,
+  "command": "kill",
+  "signal": "SIGTERM",
+  "results": [
+    {
+      "id": "4b363284",
+      "package": "amber-pm-trixie",
+      "scope": "apm-4b363284.scope",
+      "success": true
+    }
+  ]
+}
+```
+
+`kill` 会把信号发送到 scope 内全部进程，发送后不等待实例退出；可用
+`apm cli ps` 再次检查状态。
 
 ## 配置文件位置
 
@@ -345,8 +443,10 @@ extra:<包名>
 4. 调用 `apm cli config validate <pkg>` 获取 warnings；
 5. 修改运行时层/addon/base 后，提示用户完整退出应用并重新启动，新配置才会对下一次启动生效（overlay 共享挂载以包名为单位，当前不按配置指纹区分）。
 
-`apm cli` 不提供 `kill` 子命令。
+`apm cli` 的 `ps`/`stop`/`kill` 直接操作当前用户的 systemd 用户实例，可用于
+GUI 查看和关闭正在运行的应用实例。
 
 ## 实现依赖
 
 `config.json` 解析和 JSON 输出使用 `jq`；APM 包依赖已包含 `jq`。
+`ps`/`stop`/`kill` 还需要可用的 systemd 用户实例。

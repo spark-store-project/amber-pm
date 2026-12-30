@@ -117,6 +117,9 @@ if [[ $cmd == cli ]]; then
         'search:搜索软件包'
         'entries:展示入口文件'
         'config:运行时配置'
+        'ps:列出运行实例'
+        'stop:停止运行实例'
+        'kill:向运行实例发送信号'
         'help:显示接口帮助'
     )
     config_commands=(
@@ -176,6 +179,29 @@ if [[ $cmd == cli ]]; then
                         (( ${#pkgs} )) && _describe 'package' pkgs
                         ;;
                 esac
+            fi
+            ;;
+        ps)
+            if [[ $cur == -* ]]; then
+                compadd -- --json -h --help
+            fi
+            ;;
+        stop)
+            if [[ $cur == -* ]]; then
+                compadd -- --json -h --help
+            else
+                pkgs=("${(@f)$(_apm_running_instances)}")
+                (( ${#pkgs} )) && _describe 'running instance' pkgs
+            fi
+            ;;
+        kill)
+            if [[ $cur == -* ]]; then
+                compadd -- --json -s --signal -9 -h --help
+            elif [[ $prev == -s || $prev == --signal ]]; then
+                compadd -- SIGTERM SIGKILL
+            else
+                pkgs=("${(@f)$(_apm_running_instances)}")
+                (( ${#pkgs} )) && _describe 'running instance' pkgs
             fi
             ;;
     esac

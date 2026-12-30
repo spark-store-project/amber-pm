@@ -74,6 +74,9 @@ out="$(apm cli capabilities)"
 assert_eq "capabilities schema" "1" "$(printf '%s' "$out" | jq -r '.schema')"
 assert_contains "capabilities 列出 list" "$out" '"list"'
 assert_contains "capabilities 列出版本" "$out" '"apm_version"'
+assert_contains "capabilities 列出 ps" "$out" '"ps"'
+assert_contains "capabilities 列出 stop" "$out" '"stop"'
+assert_contains "capabilities 列出 kill" "$out" '"kill"'
 
 out="$(apm cli list --installed)"
 assert_eq "list JSON schema" "1" "$(printf '%s' "$out" | jq -r '.schema')"

@@ -54,7 +54,7 @@ _apm_cli() { # cur cword words...
     shift 2
     local -a words=("$@")
     local sub="${words[2]:-}" sub2="${words[3]:-}"
-    local cli_commands="capabilities list show search entries config help"
+    local cli_commands="capabilities list show search entries config ps stop kill help"
 
     if [ "$cword" -le 2 ]; then
         if [[ "$cur" == -* ]]; then
@@ -102,6 +102,27 @@ _apm_cli() { # cur cword words...
                         COMPREPLY=( $(compgen -W "$(_apm_all_pkgs)" -- "$cur") )
                         ;;
                 esac
+            fi
+            ;;
+        ps)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json -h --help" -- "$cur") )
+            fi
+            ;;
+        stop)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json -h --help" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "$(_apm_running_instances)" -- "$cur") )
+            fi
+            ;;
+        kill)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json -s --signal -9 -h --help" -- "$cur") )
+            elif [ "$prev" = "-s" ] || [ "$prev" = "--signal" ]; then
+                COMPREPLY=( $(compgen -W "SIGTERM SIGKILL" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "$(_apm_running_instances)" -- "$cur") )
             fi
             ;;
     esac

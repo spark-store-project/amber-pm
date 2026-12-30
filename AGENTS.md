@@ -45,6 +45,8 @@ apm kill [-s 信号] <实例ID|包名|scope>  # 默认 SIGTERM；-9=SIGKILL
 
 - 目标按元数据解析；包名会匹配该包的全部运行实例。实例 ID 也作为
   `APM_INSTANCE_ID` 注入应用环境。
+- `apm cli ps` / `apm cli stop` / `apm cli kill` 提供同一生命周期的 JSON
+  机器接口，`apm cli capabilities` 会列出；字段见 `docs/apm-cli-api.md`。
 - 启动指令来自 `apm run` 收到的命令与参数，按 shell 引号转义保存和显示；
   升级前启动、元数据里没有该字段的实例显示 `-`。
 - 这些命令操作当前用户的 systemd 用户实例，直接以启动应用的用户运行
@@ -183,7 +185,8 @@ apm clean
 - 用户运行时配置位于 `${XDG_CONFIG_HOME:-$HOME/.config}/apm/packages/<包名>/config.json`，
   只覆盖运行时 env/挂载/base/addons/extra 层，不改写 `/var/lib/apm` 包元数据；
   `apm cli config show|validate|apply|reset|path` 是隐藏的 GUI/脚本接口，
-  `apm --help-cli` 查看入口，完整 schema 与字段约定见 `docs/apm-cli-api.md`。
+  `apm cli capabilities|list|show|search|entries|ps|stop|kill` 与
+  `apm --help-cli` 一起提供入口，完整 schema 与字段约定见 `docs/apm-cli-api.md`。
   缺失的 base/addon/层会在启动时 warning 并跳过；`apm run` 使用 APM 生成的
   runtime plan，`ace-run` 读取 plan；直接执行 `ace-run` 也通过 runtime 库生成
   默认 plan，不再在 `ace-run` 内维护默认 env/挂载列表。
@@ -390,6 +393,7 @@ apm policy <包>                      # 已安装/候选版本
 - 回归测试：`tests/run-quoting-test.sh`（运行/参数/overlay）、
   `tests/native-pkg-test.sh`（原生包管理，本地假仓库，无需 root）、
   `tests/base-version-test.sh`（base/addon 固定版本与 gc）、
-  `tests/lifecycle-test.sh`（ps/stop/kill 的 scope 元数据与失败分支）、
+  `tests/lifecycle-test.sh`（ps/stop/kill 的 scope 元数据与失败分支、cli 接口）、
+  `tests/cli-query-test.sh`（`apm cli` 查询接口）、
   `tests/cli-config-test.sh`（`apm cli config` 用户配置接口）与
   `tests/completion-test.sh`（bash 补全，需要 bash-completion）。

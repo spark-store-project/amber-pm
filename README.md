@@ -335,6 +335,8 @@ apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE>   # default SIGTERM; -9 is SIGKILL
   processes in the scope.
 - Targets may be an instance ID, a scope name, or a package name; a package name
   matches all running instances of that package.
+- Machine-readable equivalents are `apm cli ps` (JSON instances),
+  `apm cli stop`, and `apm cli kill`; see [docs/apm-cli-api.md](docs/apm-cli-api.md).
 - If the application's main process exits while background children remain in
   the scope, `apm run` keeps the overlay mounted until the scope is empty or
   `stop`/`kill` ends it.
@@ -482,6 +484,9 @@ bash tests/lifecycle-test.sh
 
 # Hidden `apm cli config` user-runtime API
 bash tests/cli-config-test.sh
+
+# `apm cli` query API (capabilities/list/show/search/entries)
+bash tests/cli-query-test.sh
 
 # Shell completion (requires bash-completion; skipped if unavailable)
 bash tests/completion-test.sh

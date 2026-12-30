@@ -6,7 +6,8 @@
 # 验证：
 #   * 没有可用 systemd 用户实例时命令明确失败，不做 /proc 降级；
 #   * 实例元数据能列出，失效元数据会被清理；
-#   * stop / kill 能按实例 ID、scope 或包名解析目标，并调用 systemctl。
+#   * stop / kill 能按实例 ID、scope 或包名解析目标，并调用 systemctl；
+#   * apm cli ps/stop/kill 输出结构化 JSON，capabilities 列出这些命令。
 # =============================================================================
 set -u
 
@@ -122,6 +123,11 @@ rc=$?
 assert_eq "无 user systemd 时 apm stop 失败" "1" "$rc"
 assert_contains "无 user systemd 时 stop 提示不可用" "$out" "systemd"
 
+out="$(FAKE_SYSTEMD_AVAILABLE=0 run_apm cli ps)"
+rc=$?
+assert_eq "无 user systemd 时 apm cli ps 失败" "1" "$rc"
+assert_contains "无 user systemd 时 cli ps 提示不可用" "$out" "systemd"
+
 out="$(FAKE_SYSTEMD_AVAILABLE=0 run_apm --help)"
 assert_not_contains "无 user systemd 时帮助不列出 ps" "$out" "列出正在运行的 APM 实例"
 out="$(run_apm --help)"
@@ -150,6 +156,28 @@ assert_contains "apm ps 列出启动指令" "$out" "/bin/sleep 10 --flag"
 assert_not_contains "apm ps 忽略失效 scope" "$out" "bbbb2222"
 assert_no_file "apm ps 清理失效元数据" "$instances/bbbb2222.meta"
 
+# --- 2.1 api 能力与 cli ps JSON ------------------------------------------
+out="$(run_apm cli capabilities)"
+rc=$?
+assert_eq "apm cli capabilities 返回 0" "0" "$rc"
+assert_contains "capabilities 列出 ps" "$out" '"ps"'
+assert_contains "capabilities 列出 stop" "$out" '"stop"'
+assert_contains "capabilities 列出 kill" "$out" '"kill"'
+
+out="$(run_apm cli ps)"
+rc=$?
+assert_eq "apm cli ps 返回 0" "0" "$rc"
+assert_eq "apm cli ps schema" "1" "$(printf '%s' "$out" | jq -r '.schema')"
+assert_eq "apm cli ps command" "ps" "$(printf '%s' "$out" | jq -r '.command')"
+assert_eq "apm cli ps 实例数" "1" "$(printf '%s' "$out" | jq -r '.instances | length')"
+assert_eq "apm cli ps 实例 ID" "aaaa1111" "$(printf '%s' "$out" | jq -r '.instances[0].id')"
+assert_eq "apm cli ps 包名" "test-app" "$(printf '%s' "$out" | jq -r '.instances[0].package')"
+assert_eq "apm cli ps 状态" "active" "$(printf '%s' "$out" | jq -r '.instances[0].state')"
+assert_eq "apm cli ps 启动指令" "/bin/sleep 10 --flag" \
+    "$(printf '%s' "$out" | jq -r '.instances[0].command')"
+assert_eq "apm cli ps pids 数组" "array" \
+    "$(printf '%s' "$out" | jq -r '.instances[0].pids | type')"
+
 # --- 3. stop 按包名停止；结束后删除元数据 ---------------------------------
 : > "$FAKE_SYSTEMD_LOG"
 out="$(run_apm stop test-app)"
@@ -158,6 +186,18 @@ assert_eq "apm stop 包名返回 0" "0" "$rc"
 assert_contains "apm stop 调用 systemctl stop" "$(cat "$FAKE_SYSTEMD_LOG")" "stop apm-aaaa1111.scope"
 assert_contains "apm stop 输出已停止" "$out" "已停止"
 assert_no_file "apm stop 结束清理元数据" "$instances/aaaa1111.meta"
+
+# --- 3.1 cli stop ---------------------------------------------------------
+new_meta "$instances/dddd4444.meta" dddd4444 cli-stop-app apm-dddd4444.scope "/bin/sleep 20"
+set_scope_active apm-dddd4444.scope
+: > "$FAKE_SYSTEMD_LOG"
+out="$(run_apm cli stop cli-stop-app)"
+rc=$?
+assert_eq "apm cli stop 返回 0" "0" "$rc"
+assert_eq "apm cli stop command" "stop" "$(printf '%s' "$out" | jq -r '.command')"
+assert_eq "apm cli stop 结果 ID" "dddd4444" "$(printf '%s' "$out" | jq -r '.results[0].id')"
+assert_eq "apm cli stop success" "true" "$(printf '%s' "$out" | jq -r '.results[0].success')"
+assert_no_file "apm cli stop 清理元数据" "$instances/dddd4444.meta"
 
 # --- 4. kill -9 按实例 ID 发送 SIGKILL ------------------------------------
 new_meta "$instances/cccc3333.meta" cccc3333 kill-app apm-cccc3333.scope
@@ -168,6 +208,27 @@ rc=$?
 assert_eq "apm kill -9 返回 0" "0" "$rc"
 assert_contains "apm kill 调用 systemctl kill" "$(cat "$FAKE_SYSTEMD_LOG")" "kill --kill-who=all --signal=SIGKILL apm-cccc3333.scope"
 assert_contains "apm kill 输出信号" "$out" "SIGKILL"
+
+# --- 4.1 cli kill ---------------------------------------------------------
+new_meta "$instances/eeee5555.meta" eeee5555 cli-kill-app apm-eeee5555.scope "/bin/sleep 30"
+set_scope_active apm-eeee5555.scope
+: > "$FAKE_SYSTEMD_LOG"
+out="$(run_apm cli kill -9 eeee5555)"
+rc=$?
+assert_eq "apm cli kill 返回 0" "0" "$rc"
+assert_eq "apm cli kill command" "kill" "$(printf '%s' "$out" | jq -r '.command')"
+assert_eq "apm cli kill signal" "SIGKILL" "$(printf '%s' "$out" | jq -r '.signal')"
+assert_eq "apm cli kill success" "true" "$(printf '%s' "$out" | jq -r '.results[0].success')"
+assert_contains "apm cli kill 调用 systemctl kill" "$(cat "$FAKE_SYSTEMD_LOG")" \
+    "kill --kill-who=all --signal=SIGKILL apm-eeee5555.scope"
+
+: > "$FAKE_SYSTEMD_LOG"
+out="$(run_apm cli kill --signal=TERM apm-eeee5555.scope)"
+rc=$?
+assert_eq "apm cli kill 指定信号返回 0" "0" "$rc"
+assert_eq "apm cli kill 指定信号" "TERM" "$(printf '%s' "$out" | jq -r '.signal')"
+assert_contains "apm cli kill 传指定信号" "$(cat "$FAKE_SYSTEMD_LOG")" \
+    "--signal=TERM apm-eeee5555.scope"
 
 # --- 5. kill --signal 按 scope 名发送指定信号 ------------------------------
 : > "$FAKE_SYSTEMD_LOG"

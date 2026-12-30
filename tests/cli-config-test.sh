@@ -60,6 +60,7 @@ apm() {
 
 out="$(apm --help-cli)"
 assert_contains "help-cli 列出 config show" "$out" "apm cli config show"
+assert_contains "help-cli 列出 ps" "$out" "apm cli ps"
 out="$(apm --help)"
 assert_contains "普通 help 提到 --help-cli" "$out" "--help-cli"
 assert_not_contains "普通 help 不暴露 cli config 子命令" "$out" "apm cli config show"

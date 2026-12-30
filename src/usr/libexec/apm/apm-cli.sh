@@ -15,6 +15,9 @@ Usage:
   apm cli show <package>... [--json]
   apm cli search <keyword>... [--json]
   apm cli entries <package>... [--json]
+  apm cli ps [--json]
+  apm cli stop <instance|package|scope>... [--json]
+  apm cli kill [-s SIGNAL] <instance|package|scope>... [--json]
   apm cli config show <package> [--json]
   apm cli config validate <package>
   apm cli config apply <package> <config.json|->
@@ -22,11 +25,17 @@ Usage:
   apm cli config path <package>
   apm cli help
 
-Query commands print machine-readable JSON on stdout and never include
-terminal colors. Errors and warnings go to stderr. `capabilities` reports
+Commands print machine-readable JSON on stdout and never include terminal
+colors. Errors and warnings go to stderr. `capabilities` reports
 the interface schema/version and supported commands so callers can feature
 detect newer APM versions. When the interface is unavailable, external
 callers should fall back to the previous human-command parsing.
+
+`ps`/`stop`/`kill` manage running instances through the systemd user
+instance. They are unavailable when there is no usable systemd user instance
+(no `/proc` fallback). `stop` and `kill` accept multiple targets; a package
+name matches all running instances of that package. `kill` defaults to
+SIGTERM, and `-s`/`--signal` selects another signal.
 
 User config path:
   ${XDG_CONFIG_HOME:-$HOME/.config}/apm/packages/<package>/config.json
@@ -202,7 +211,7 @@ apm_cli_capabilities() {
         command: "capabilities",
         apm_version: $version,
         formats: ["json"],
-        commands: ["capabilities", "list", "show", "search", "entries", "config"]
+        commands: ["capabilities", "list", "show", "search", "entries", "config", "ps", "stop", "kill"]
     }'
 }
 
@@ -557,6 +566,199 @@ apm_cli_entries() {
     }'
 }
 
+apm_cli_ps() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli ps [--json]" "Usage: apm cli ps [--json]")"
+                return 0
+                ;;
+            *)
+                log.error "$(apm_t "用法: apm cli ps [--json]" "Usage: apm cli ps [--json]")"
+                return 1
+                ;;
+        esac
+    done
+    _apm_lifecycle_require || return 1
+
+    _apm_instance_records | jq -R -s --arg sep $'\x1f' '
+        split("\n")
+        | map(select(length > 0) | split($sep) | {
+            id: .[0],
+            package: .[1],
+            scope: .[2],
+            state: .[3],
+            pid: (if .[4] == "-" then null else (.[4] | tonumber) end),
+            pids: (if .[9] == "" then [] else (.[9] | split(",") | map(tonumber)) end),
+            processes: (.[5] | tonumber),
+            started: (if .[6] == "" then null else (.[6] | tonumber) end),
+            started_at: (if .[7] == "-" then null else .[7] end),
+            command: (if .[8] == "-" then null else .[8] end)
+        })
+        | {schema: 1, command: "ps", instances: .}
+    '
+}
+
+apm_cli_stop() {
+    local -a targets=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli stop <实例ID|包名|scope>... [--json]" "Usage: apm cli stop <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+                return 0
+                ;;
+            --)
+                shift
+                targets+=("$@")
+                break
+                ;;
+            -*)
+                log.error "$(apm_t "用法: apm cli stop <实例ID|包名|scope>... [--json]" "Usage: apm cli stop <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+                return 1
+                ;;
+            *)
+                targets+=("$1")
+                ;;
+        esac
+        shift
+    done
+    if [ "${#targets[@]}" -eq 0 ]; then
+        log.error "$(apm_t "用法: apm cli stop <实例ID|包名|scope>... [--json]" "Usage: apm cli stop <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+        return 1
+    fi
+
+    _apm_lifecycle_require || return 1
+
+    local dir files file id pkg scope ok rc=0 obj
+    local -a results=()
+    dir="$(_apm_instance_dir 2>/dev/null || true)"
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+        log.error "$(apm_t "找不到正在运行的 APM 实例" "No running APM instance found")"
+        return 1
+    fi
+    files="$(_apm_instance_resolve_targets "$dir" "${targets[@]}")" || return 1
+
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        id="$(_apm_instance_meta_get "$file" id)"
+        pkg="$(_apm_instance_meta_get "$file" package)"
+        scope="$(_apm_instance_meta_get "$file" scope)"
+        ok=true
+        if systemctl --user stop "$scope" >/dev/null; then
+            if ! _apm_scope_active "$scope"; then
+                rm -f -- "$file" 2>/dev/null || true
+            fi
+        else
+            ok=false
+            rc=1
+        fi
+        obj="$(jq -nc --arg id "$id" --arg package "$pkg" --arg scope "$scope" \
+            --argjson success "$ok" \
+            '{id: $id, package: $package, scope: $scope, success: $success}')" || return 1
+        results+=("$obj")
+    done <<< "$files"
+
+    if [ ${#results[@]} -gt 0 ]; then
+        printf '%s\n' "${results[@]}" | jq -s '{schema: 1, command: "stop", results: .}'
+    else
+        printf '{"schema":1,"command":"stop","results":[]}\n'
+    fi
+    return "$rc"
+}
+
+apm_cli_kill() {
+    local signal="SIGTERM"
+    local -a targets=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) ;;
+            -h | --help)
+                log.info "$(apm_t "用法: apm cli kill [-s 信号] <实例ID|包名|scope>... [--json]" "Usage: apm cli kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+                return 0
+                ;;
+            -s | --signal)
+                shift
+                [ $# -gt 0 ] || {
+                    log.error "$(apm_t "缺少信号名" "Signal name required")"
+                    return 1
+                }
+                signal="$1"
+                ;;
+            --signal=*)
+                signal="${1#--signal=}"
+                ;;
+            --)
+                shift
+                targets+=("$@")
+                break
+                ;;
+            -9)
+                signal="SIGKILL"
+                ;;
+            -[0-9]*)
+                signal="${1#-}"
+                ;;
+            -*)
+                log.error "$(apm_t "用法: apm cli kill [-s 信号] <实例ID|包名|scope>... [--json]" "Usage: apm cli kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+                return 1
+                ;;
+            *)
+                targets+=("$1")
+                ;;
+        esac
+        shift
+    done
+    if [ "${#targets[@]}" -eq 0 ]; then
+        log.error "$(apm_t "用法: apm cli kill [-s 信号] <实例ID|包名|scope>... [--json]" "Usage: apm cli kill [-s SIGNAL] <INSTANCE_ID|PACKAGE|SCOPE>... [--json]")"
+        return 1
+    fi
+    case "$signal" in
+        '' | *[!A-Za-z0-9+_-]*)
+            log.error "$(apm_t "无效的信号名" "Invalid signal name")"
+            return 1
+            ;;
+    esac
+
+    _apm_lifecycle_require || return 1
+
+    local dir files file id pkg scope ok rc=0 obj
+    local -a results=()
+    dir="$(_apm_instance_dir 2>/dev/null || true)"
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+        log.error "$(apm_t "找不到正在运行的 APM 实例" "No running APM instance found")"
+        return 1
+    fi
+    files="$(_apm_instance_resolve_targets "$dir" "${targets[@]}")" || return 1
+
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        id="$(_apm_instance_meta_get "$file" id)"
+        pkg="$(_apm_instance_meta_get "$file" package)"
+        scope="$(_apm_instance_meta_get "$file" scope)"
+        ok=true
+        if ! systemctl --user kill --kill-who=all --signal="$signal" "$scope" >/dev/null; then
+            ok=false
+            rc=1
+        fi
+        obj="$(jq -nc --arg id "$id" --arg package "$pkg" --arg scope "$scope" \
+            --argjson success "$ok" \
+            '{id: $id, package: $package, scope: $scope, success: $success}')" || return 1
+        results+=("$obj")
+    done <<< "$files"
+
+    if [ ${#results[@]} -gt 0 ]; then
+        printf '%s\n' "${results[@]}" | jq -s --arg signal "$signal" \
+            '{schema: 1, command: "kill", signal: $signal, results: .}'
+    else
+        printf '{"schema":1,"command":"kill","signal":%s,"results":[]}\n' \
+            "$(jq -Rn --arg signal "$signal" '$signal')"
+    fi
+    return "$rc"
+}
+
 apm_cli() {
     local sub="${1:-}"
     [ -n "$sub" ] || { apm_cli_help; return 1; }
@@ -567,6 +769,9 @@ apm_cli() {
         show) apm_cli_show "$@" ;;
         search) apm_cli_search "$@" ;;
         entries) apm_cli_entries "$@" ;;
+        ps) apm_cli_ps "$@" ;;
+        stop) apm_cli_stop "$@" ;;
+        kill) apm_cli_kill "$@" ;;
         config) apm_cli_config "$@" ;;
         help | --help | -h) apm_cli_help ;;
         *) log.error "$(printf "$(apm_t "未知 cli 子命令: %s" "Unknown cli subcommand: %s")" "$sub")"; return 1 ;;

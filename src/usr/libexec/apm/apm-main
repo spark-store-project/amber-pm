@@ -723,8 +723,8 @@ _apm_instance_cleanup() {
 
 _apm_lifecycle_require() {
     if ! _apm_user_systemd_available; then
-        log.error "$(apm_t "当前环境没有可用的 systemd 用户实例，apm ps/stop/kill 不可用" \
-            "No usable systemd user instance; apm ps/stop/kill are not available")"
+        log.error "$(apm_t "当前环境没有可用的 systemd 用户实例，apm ps/stop/kill（含 apm cli）不可用" \
+            "No usable systemd user instance; apm ps/stop/kill (including apm cli) are not available")"
         return 1
     fi
 }
@@ -990,30 +990,11 @@ _apm_instance_resolve_targets() {
     return 0
 }
 
-_apm_cmd_ps() {
-    local arg
-    for arg in "$@"; do
-        case "$arg" in
-            -h | --help)
-                log.info "$(apm_t "用法: apm ps" "Usage: apm ps")"
-                return 0
-                ;;
-            *)
-                log.error "$(apm_t "用法: apm ps" "Usage: apm ps")"
-                return 1
-                ;;
-        esac
-    done
-
-    _apm_lifecycle_require || return 1
-
-    local dir file id pkg scope state started started_text pids first_pid procs command
-    local header=0
+_apm_instance_records() {
+    local dir file id pkg scope state started started_epoch started_text
+    local pids first_pid processes pids_csv command
     dir="$(_apm_instance_dir 2>/dev/null || true)"
-    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
-        log.info "$(apm_t "没有正在运行的 APM 实例" "No running APM instances")"
-        return 0
-    fi
+    [ -n "$dir" ] && [ -d "$dir" ] || return 0
 
     for file in "$dir"/*.meta; do
         [ -f "$file" ] || continue
@@ -1039,18 +1020,51 @@ _apm_cmd_ps() {
 
         pids="$(_apm_scope_pids "$scope")"
         first_pid="-"
-        procs=0
+        processes=0
+        pids_csv=""
         if [ -n "$pids" ]; then
             first_pid="$(printf '%s\n' "$pids" | head -n 1)"
-            procs="$(printf '%s\n' "$pids" | wc -l | tr -d ' ')"
+            processes="$(printf '%s\n' "$pids" | wc -l | tr -d ' ')"
+            pids_csv="$(printf '%s\n' "$pids" | tr '\n' ',')"
+            pids_csv="${pids_csv%,}"
         fi
         started="$(_apm_instance_meta_get "$file" started)"
         case "$started" in
-            '' | *[!0-9]*) started_text="-" ;;
-            *) started_text="$(date -d "@$started" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$started")" ;;
+            '' | *[!0-9]*) started_epoch=""; started_text="-" ;;
+            *) started_epoch="$started"
+               started_text="$(date -d "@$started" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$started")" ;;
         esac
         command="$(_apm_instance_meta_get "$file" command)"
         [ -n "$command" ] || command="-"
+
+        printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' \
+            "$id" "$pkg" "$scope" "$state" "$first_pid" "$processes" \
+            "$started_epoch" "$started_text" "$command" "$pids_csv"
+    done
+}
+
+_apm_cmd_ps() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h | --help)
+                log.info "$(apm_t "用法: apm ps" "Usage: apm ps")"
+                return 0
+                ;;
+            *)
+                log.error "$(apm_t "用法: apm ps" "Usage: apm ps")"
+                return 1
+                ;;
+        esac
+    done
+
+    _apm_lifecycle_require || return 1
+
+    local id pkg scope state first_pid processes started_epoch started_text command pids_csv
+    local sep=$'\x1f'
+    local header=0
+    while IFS="$sep" read -r id pkg scope state first_pid processes started_epoch started_text command pids_csv; do
+        [ -n "$id" ] || continue
 
         if [ "$header" = "0" ]; then
             printf '%-8s  %-28s  %-10s  %-7s  %-5s  %-19s  %s\n' \
@@ -1058,8 +1072,8 @@ _apm_cmd_ps() {
             header=1
         fi
         printf '%-8s  %-28s  %-10s  %-7s  %-5s  %-19s  %s\n' \
-            "$id" "$pkg" "$state" "$first_pid" "$procs" "$started_text" "$command"
-    done
+            "$id" "$pkg" "$state" "$first_pid" "$processes" "$started_text" "$command"
+    done < <(_apm_instance_records)
 
     if [ "$header" = "0" ]; then
         log.info "$(apm_t "没有正在运行的 APM 实例" "No running APM instances")"

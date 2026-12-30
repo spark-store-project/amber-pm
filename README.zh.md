@@ -255,6 +255,8 @@ apm kill [-s 信号] <实例ID|包名>   # 默认 SIGTERM；-9 为 SIGKILL
 - `apm stop` 使用 `systemctl --user stop` 优雅停止；15 秒内未退出会由 systemd
   发送 SIGKILL。`apm kill` 向该 scope 的所有进程发送指定信号。
 - 目标可以是实例 ID、scope 名或包名；包名会匹配该包的所有运行实例。
+- 机器接口：`apm cli ps` 输出实例 JSON，`apm cli stop`/`apm cli kill` 执行停止和
+  发信号；字段与返回结构见 [docs/apm-cli-api.md](docs/apm-cli-api.md)。
 - 应用主进程退出后如果 scope 里仍有后台子进程，`apm run` 不会卸载 overlay，
   直到 scope 为空或用 `stop`/`kill` 结束。
 - 没有可用的 systemd 用户实例时，不提供 `ps`/`stop`/`kill`，`apm run` 保持
@@ -388,6 +390,9 @@ bash tests/lifecycle-test.sh
 
 # 隐藏的 `apm cli config` 用户运行时接口
 bash tests/cli-config-test.sh
+
+# `apm cli` 查询接口（capabilities/list/show/search/entries）
+bash tests/cli-query-test.sh
 
 # shell 补全（需要 bash-completion；没有则自动跳过）
 bash tests/completion-test.sh
