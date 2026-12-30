@@ -46,12 +46,20 @@ case "$1" in
 				echo "自动迁移未完成。修复后请手动执行: sudo apm migrate"
 			fi
 		fi
+
+		# 麒麟 9000C（Maleoon 910）base 驱动同步（由 gpu-compat 包提供）
+		if command -v amber-pm-configure-maleoon910-host >/dev/null 2>&1; then
+			amber-pm-configure-maleoon910-host || true
+		fi
 		;;
 	triggered)
 		# 有软件包（包括用宿主 apt 安装的 APM 包）写入 /var/lib/apm 时重新做集成
 		amber-pm-dstore-patch || true
 		amber-pm-desktop-fix || true
 		amber-pm-configure-nvidia-host || true
+		if command -v amber-pm-configure-maleoon910-host >/dev/null 2>&1; then
+			amber-pm-configure-maleoon910-host || true
+		fi
 		;;
 esac
 

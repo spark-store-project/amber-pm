@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# Link the host Maleoon 910 GLVND/GBM/Vulkan driver stack into an Amber PM
+# (APM) base rootfs environment.
+#
+# APM bind-mounts the host root at /host inside bwrap containers, so this
+# helper only creates symlinks under /var/lib/apm/<base>/files/ace-env that
+# point to /host/... plus the standard GLVND/Vulkan JSON files. It does not set
+# LD_PRELOAD or LD_LIBRARY_PATH and does not replace the base Mesa libraries.
+#
+# usage:
+#   amber-pm-configure-maleoon910 <ace-env>
+#   amber-pm-configure-maleoon910 --all
+#   amber-pm-configure-maleoon910 --status
+set -euo pipefail
+
+APM_STATE_DIR="${APM_STATE_DIR:-${APM_ROOT:-}/var/lib/apm}"
+APM_STATE_DIR="${APM_STATE_DIR%/}"
+
+# Highest symbol versions required by the host Maleoon shims and blobs
+# (gxde-hisi-9000c-gpu-compat 2.0.x/2.1.0). Bases that cannot satisfy them are
+# skipped with a warning instead of being left with broken links.
+MIN_GLIBC="${APM_MALEOON_MIN_GLIBC:-2.38}"
+MIN_GLIBCXX="${APM_MALEOON_MIN_GLIBCXX:-3.4.22}"
+
+HOST_LIBDIR=""
+if [ -n "${MALEOON_LIBDIR:-}" ]; then
+    HOST_LIBDIR="${MALEOON_LIBDIR%/}"
+else
+    for d in /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib; do
+        if [ -e "$d/libEGL_maleoon910.so.0" ] || [ -e "$d/maleoon910/libGFX_hisi.so.0.8.0" ]; then
+            HOST_LIBDIR="$d"
+            break
+        fi
+    done
+fi
+
+ACTION=""
+ENV_PATH=""
+
+warn() {
+    printf '[apm-maleoon910] %s\n' "$*" >&2
+}
+
+info() {
+    printf '[apm-maleoon910] %s\n' "$*"
+}
+
+usage() {
+    cat <<EOF
+用法: $(basename "$0") [选项]
+  <ace-env>    配置单个 APM base 环境（APM 触发钩子使用）
+  --all        配置所有 APM base 环境
+  --status     显示 APM base 环境、ABI 与同步状态
+EOF
+}
+
+host_driver_present() {
+    [ -n "$HOST_LIBDIR" ] || return 1
+    [ -e "$HOST_LIBDIR/libEGL_maleoon910.so.0" ] ||
+        [ -e "$HOST_LIBDIR/maleoon910/libGFX_hisi.so.0.8.0" ]
+}
+
+host_problem() {
+    local missing="" f
+    for f in \
+        "$HOST_LIBDIR/libEGL_maleoon910.so.0" \
+        "$HOST_LIBDIR/gbm/hisi-dpu_gbm.so" \
+        "$HOST_LIBDIR/maleoon910/libGFX_hisi.so.0.8.0" \
+        "$HOST_LIBDIR/maleoon910/libhvgr.so" \
+        "$HOST_LIBDIR/maleoon910/libbishenggpucompiler_v200.so.15" \
+        "$HOST_LIBDIR/maleoon910/libc_secshared.so" \
+        "$HOST_LIBDIR/maleoon910/libmaleoon_wl_cli.so.0" \
+        "$HOST_LIBDIR/maleoon910/libm_drm.so" \
+        "$HOST_LIBDIR/maleoon910/libvulkan_maleoon910.so" \
+        /usr/share/glvnd/egl_vendor.d/10_maleoon910.json \
+        /etc/vulkan/icd.d/maleoon_vulkan.json; do
+        [ -e "$f" ] || missing="$missing $f"
+    done
+    [ -z "$missing" ] || printf '缺少%s\n' "$missing"
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ] && [ "$APM_STATE_DIR" = "/var/lib/apm" ]; then
+        warn "需要 root 权限运行（用 sudo $0 ...）"
+        exit 1
+    fi
+}
+
+apm_base_dirs() {
+    local d name
+    for d in "$APM_STATE_DIR"/*/files/ace-env; do
+        [ -d "$d" ] || continue
+        name="${d%/files/ace-env}"
+        name="${name##*/}"
+        case "$name" in
+            apm|apm-conf|db|lists|cache) continue ;;
+        esac
+        printf '%s\n' "$d"
+    done
+}
+
+env_libdir() {
+    local env="${1%/}"
+    if [ -n "$HOST_LIBDIR" ] && [ -d "$env$HOST_LIBDIR" ]; then
+        printf '%s\n' "$HOST_LIBDIR"
+        return 0
+    fi
+    return 1
+}
+
+env_abi_problem() {
+    local env="${1%/}" libdir="$2" missing="" f
+    for f in \
+        libEGL.so.1 \
+        libgbm.so.1 \
+        libvulkan.so.1 \
+        libc.so.6 \
+        libstdc++.so.6 \
+        libwayland-client.so.0; do
+        [ -f "$env$libdir/$f" ] || missing="$missing $f"
+    done
+    [ -d "$env/usr/share/glvnd/egl_vendor.d" ] || missing="$missing usr/share/glvnd/egl_vendor.d"
+    if [ -n "$missing" ]; then
+        printf '缺少%s\n' "$missing"
+        return 0
+    fi
+    if ! LC_ALL=C grep -aqF "GLIBC_${MIN_GLIBC}" "$env$libdir/libc.so.6" 2>/dev/null; then
+        printf 'glibc 过旧（需要 GLIBC_%s）\n' "$MIN_GLIBC"
+        return 0
+    fi
+    if ! LC_ALL=C grep -aqF "GLIBCXX_${MIN_GLIBCXX}" "$env$libdir/libstdc++.so.6" 2>/dev/null; then
+        printf 'libstdc++ 过旧（需要 GLIBCXX_%s）\n' "$MIN_GLIBCXX"
+        return 0
+    fi
+    return 0
+}
+
+ensure_symlink() {
+    local src="$1" dst="$2" cur target
+    target="/host$src"
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        warn "宿主文件不存在，跳过: $src"
+        return 1
+    fi
+    if [ -L "$dst" ]; then
+        cur="$(readlink "$dst" || true)"
+        if [ "$cur" = "$target" ]; then
+            return 0
+        fi
+        case "$cur" in
+            /host/*)
+                ln -sfn "$target" "$dst"
+                ;;
+            *)
+                warn "目标已是其他符号链接，跳过: $dst -> $cur"
+                return 1
+                ;;
+        esac
+    elif [ -e "$dst" ]; then
+        warn "目标已存在且不是符号链接，跳过: $dst"
+        return 1
+    else
+        mkdir -p "$(dirname "$dst")"
+        ln -s "$target" "$dst"
+    fi
+}
+
+configure_env() {
+    local env="${1%/}" libdir problem src name
+    if [ ! -d "$env" ]; then
+        warn "APM base 环境不存在: $env"
+        return 1
+    fi
+    if ! libdir="$(env_libdir "$env")"; then
+        warn "跳过 $env: 容器内缺少宿主库目录 $HOST_LIBDIR"
+        return 0
+    fi
+    problem="$(env_abi_problem "$env" "$libdir")"
+    if [ -n "$problem" ]; then
+        warn "跳过 ABI 不兼容的 APM base $env: $problem"
+        return 0
+    fi
+
+    ensure_symlink "$HOST_LIBDIR/maleoon910" "$env$libdir/maleoon910" || true
+    ensure_symlink "$HOST_LIBDIR/maleoon910-gles" "$env$libdir/maleoon910-gles" || true
+    ensure_symlink "$HOST_LIBDIR/libEGL_maleoon910.so.0" "$env$libdir/libEGL_maleoon910.so.0" || true
+    ensure_symlink "$HOST_LIBDIR/gbm/hisi-dpu_gbm.so" "$env$libdir/gbm/hisi-dpu_gbm.so" || true
+
+    # libGFX_hisi's DT_NEEDED libs have no RUNPATH in the container; expose the
+    # private shims in the base's default library directory as well.
+    for src in "$HOST_LIBDIR/maleoon910"/*; do
+        [ -e "$src" ] || continue
+        name="${src##*/}"
+        ensure_symlink "$src" "$env$libdir/$name" || true
+    done
+
+    ensure_symlink "/usr/share/glvnd/egl_vendor.d/10_maleoon910.json" \
+        "$env/usr/share/glvnd/egl_vendor.d/10_maleoon910.json" || true
+    ensure_symlink "/etc/vulkan/icd.d/maleoon_vulkan.json" \
+        "$env/etc/vulkan/icd.d/maleoon_vulkan.json" || true
+
+    info "已同步 APM base: $env"
+    return 0
+}
+
+env_is_synced() {
+    local env="${1%/}" libdir="$2" prefix="/host$HOST_LIBDIR"
+    [ "$(readlink "$env$libdir/libEGL_maleoon910.so.0" 2>/dev/null || true)" = "$prefix/libEGL_maleoon910.so.0" ] &&
+    [ "$(readlink "$env$libdir/maleoon910" 2>/dev/null || true)" = "$prefix/maleoon910" ] &&
+    [ "$(readlink "$env$libdir/libmaleoon_wl_cli.so.0" 2>/dev/null || true)" = "$prefix/maleoon910/libmaleoon_wl_cli.so.0" ] &&
+    [ "$(readlink "$env$libdir/gbm/hisi-dpu_gbm.so" 2>/dev/null || true)" = "$prefix/gbm/hisi-dpu_gbm.so" ] &&
+    [ "$(readlink "$env/usr/share/glvnd/egl_vendor.d/10_maleoon910.json" 2>/dev/null || true)" = "/host/usr/share/glvnd/egl_vendor.d/10_maleoon910.json" ] &&
+    [ "$(readlink "$env/etc/vulkan/icd.d/maleoon_vulkan.json" 2>/dev/null || true)" = "/host/etc/vulkan/icd.d/maleoon_vulkan.json" ]
+}
+
+do_configure_one() {
+    local problem
+    if ! host_driver_present; then
+        return 0
+    fi
+    problem="$(host_problem)"
+    if [ -n "$problem" ]; then
+        warn "宿主 Maleoon 910 驱动不完整，跳过 $1: $problem"
+        return 1
+    fi
+    configure_env "$1"
+}
+
+do_all() {
+    local env problem
+    if ! host_driver_present; then
+        return 0
+    fi
+    problem="$(host_problem)"
+    if [ -n "$problem" ]; then
+        warn "宿主 Maleoon 910 驱动不完整，跳过 APM base 同步: $problem"
+        return 1
+    fi
+    while IFS= read -r env; do
+        configure_env "$env"
+    done < <(apm_base_dirs)
+    return 0
+}
+
+do_status() {
+    local env found=0 compatible=0 configured=0 unconfigured=0 incompatible=0
+    local libdir problem
+
+    echo "宿主库目录: ${HOST_LIBDIR:-未检测到}"
+    if ! host_driver_present; then
+        echo "宿主 Maleoon 910 驱动: 未安装或未检测到"
+        echo "跳过 APM base 检查。"
+        return 0
+    elif [ -n "$(host_problem)" ]; then
+        echo "宿主 Maleoon 910 驱动: 不完整"
+    else
+        echo "宿主 Maleoon 910 驱动: OK"
+    fi
+
+    while IFS= read -r env; do
+        found=1
+        echo "APM base: $env"
+        if ! libdir="$(env_libdir "$env")"; then
+            echo "  跳过: 容器内缺少宿主库目录 $HOST_LIBDIR"
+            incompatible=$((incompatible + 1))
+            continue
+        fi
+        problem="$(env_abi_problem "$env" "$libdir")"
+        if [ -n "$problem" ]; then
+            echo "  ABI: 不兼容 ($problem)"
+            incompatible=$((incompatible + 1))
+            continue
+        fi
+        compatible=$((compatible + 1))
+        echo "  ABI: OK"
+        if env_is_synced "$env" "$libdir"; then
+            echo "  Maleoon 910 驱动: 已同步"
+            configured=$((configured + 1))
+        else
+            echo "  Maleoon 910 驱动: 未同步或已失效"
+            unconfigured=$((unconfigured + 1))
+        fi
+    done < <(apm_base_dirs)
+
+    if [ "$found" -eq 0 ]; then
+        echo "未找到 APM base 环境。"
+        return 0
+    fi
+    echo "--- 汇总: 兼容=$compatible 已同步=$configured 未同步=$unconfigured 不兼容=$incompatible ---"
+    if [ "$unconfigured" -gt 0 ]; then
+        return 1
+    fi
+    if [ "$incompatible" -gt 0 ]; then
+        return 2
+    fi
+    return 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --all) ACTION="all"; shift ;;
+        --status) ACTION="status"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then
+                ENV_PATH="$1"
+                shift
+            fi
+            ;;
+        -*)
+            warn "未知参数: $1"
+            usage >&2
+            exit 1
+            ;;
+        *)
+            if [ -n "$ENV_PATH" ]; then
+                warn "只能指定一个 APM base 环境路径"
+                exit 1
+            fi
+            ENV_PATH="$1"
+            shift
+            ;;
+    esac
+done
+
+if [ -n "$ENV_PATH" ]; then
+    if [ -n "$ACTION" ]; then
+        warn "APM base 环境路径不能与 --all/--status 同时使用"
+        exit 1
+    fi
+    ACTION="configure"
+fi
+if [ -z "$ACTION" ]; then
+    usage >&2
+    exit 1
+fi
+
+case "$ACTION" in
+    configure)
+        require_root
+        do_configure_one "$ENV_PATH"
+        ;;
+    all)
+        require_root
+        do_all
+        ;;
+    status)
+        do_status
+        ;;
+esac

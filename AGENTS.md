@@ -337,7 +337,7 @@ apm ssaudit <本地deb>      # 本地安装本地包；校验失败也继续安�
    plan；overlayfs 组合 base 层与应用层后，`ace-run` 读取 plan（环境变量、挂载
    顺序）再通过 bwrap 进入环境执行命令。
 3. **集成**：安装/卸载后执行触发动作（`amber-pm-dstore-patch`、`amber-pm-desktop-fix`、
-   NVIDIA 配置），对应旧版 apm 仓库包的 dpkg trigger。icon/desktop/mime/schema
+   NVIDIA 配置、麒麟 9000C / Maleoon 910 配置），对应旧版 apm 仓库包的 dpkg trigger。icon/desktop/mime/schema
    缓存刷新与全盘失效链接清理交给 `amber-pm-cache-refresh --defer` 在后台合并执行，
    不阻塞安装/卸载事务，也不继承 APM 并发锁。
    桌面文件非 Kylin 统一链接到 `/usr/local/share/applications`，Kylin 用
@@ -365,6 +365,9 @@ apm policy <包>                      # 已安装/候选版本
 - **卸载依赖方**：`apm remove` 会显示依赖闭包并询问 y/n；`-y` 跳过确认，`--force` 强制卸载。
 - **NVIDIA**：`amber-pm-configure-nvidia-host`（或安装后的触发动作）会把主机驱动
   文件同步到各 base 环境。
+- **Kirin 9000C / Maleoon 910**：`amber-pm-configure-maleoon910` 会把宿主机
+  已安装的驱动（来自 gxde-hisi-9000c-gpu-compat）链接进各 base 环境；
+  glibc/libstdc++ ABI 不兼容的 base 会跳过并告警。
 
 ## 9. 扩展与定制
 

@@ -4360,6 +4360,10 @@ apm_run_triggers() { # [remove]
         if [ "$mode" != "remove" ] && command -v amber-pm-configure-nvidia >/dev/null 2>&1; then
             amber-pm-configure-nvidia "$d" >/dev/null 2>&1 || true
         fi
+        if [ "$mode" != "remove" ] && command -v amber-pm-configure-maleoon910 >/dev/null 2>&1; then
+            # 保持 stderr 可见：ABI 不兼容的 base 会跳过并告警
+            amber-pm-configure-maleoon910 "$d" >/dev/null || true
+        fi
     done
     return 0
 }

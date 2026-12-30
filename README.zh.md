@@ -20,6 +20,11 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 > 从 1.3.x 升级的用户请执行 `sudo apm migrate` 迁移已安装的软件包。
 
 > APM 会自动从主机获取 NVIDIA 驱动文件，因此您无需担心 N 卡加速问题；
+> 麒麟 9000C（Maleoon 910）主机上，APM 会自动把宿主机已安装的驱动链接进各
+> base 环境（需要 gxde-hisi-9000c-gpu-compat）；glibc/libstdc++ ABI 不兼容的
+> base 会跳过并告警。
+> 若先安装 APM base、后安装 gpu-compat，可执行
+> `sudo amber-pm-configure-maleoon910-host` 重新同步。
 > 
 > 您可在 [src](src/) 目录找到 APM 的源代码；
 > 

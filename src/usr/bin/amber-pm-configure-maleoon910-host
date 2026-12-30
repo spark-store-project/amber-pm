@@ -1,0 +1,5 @@
+#!/bin/sh
+# Configure every Amber PM (APM) base environment with the host Maleoon 910
+# driver links. Kept as a separate entry point, mirroring
+# amber-pm-configure-nvidia-host.
+exec amber-pm-configure-maleoon910 --all "$@"
