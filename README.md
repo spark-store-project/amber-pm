@@ -326,7 +326,8 @@ apm kill [-s SIGNAL] <INSTANCE_ID|PACKAGE>   # default SIGTERM; -9 is SIGKILL
 ```
 
 - `apm ps` shows the instance ID, package, systemd state, first PID, process
-  count and start time.
+  count, start time and launch command (shell-quoted; `-` for instances started
+  before this field existed).
 - `ps`/`stop`/`kill` operate on the current user's systemd user instance; run
   them as the user who launched the application (do not use `sudo`).
 - `apm stop` uses `systemctl --user stop`; systemd sends SIGKILL after 15 seconds

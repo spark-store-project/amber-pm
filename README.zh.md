@@ -248,7 +248,8 @@ apm stop <实例ID|包名>
 apm kill [-s 信号] <实例ID|包名>   # 默认 SIGTERM；-9 为 SIGKILL
 ```
 
-- `apm ps` 显示实例 ID、包名、systemd 状态、首个 PID、进程数、启动时间。
+- `apm ps` 显示实例 ID、包名、systemd 状态、首个 PID、进程数、启动时间、启动指令
+  （启动指令按 shell 引号转义；升级前启动的实例没有该字段时显示 `-`）。
 - `ps`/`stop`/`kill` 操作的是当前用户的 systemd 用户实例，请以启动应用的用户
   身份运行（不要加 `sudo`）。
 - `apm stop` 使用 `systemctl --user stop` 优雅停止；15 秒内未退出会由 systemd

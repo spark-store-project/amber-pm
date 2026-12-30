@@ -620,7 +620,16 @@ _apm_instance_new_id() {
     return 1
 }
 
-_apm_instance_meta_write() { # 文件 id 包名 scope
+_apm_instance_command_string() {
+    local out="" arg quoted
+    for arg in "$@"; do
+        printf -v quoted '%q' "$arg"
+        out+="${out:+ }$quoted"
+    done
+    printf '%s\n' "$out"
+}
+
+_apm_instance_meta_write() { # 文件 id 包名 scope 启动指令
     local file="$1"
     local tmp="${file}.tmp.$$"
     (
@@ -632,6 +641,7 @@ _apm_instance_meta_write() { # 文件 id 包名 scope
             printf 'scope=%s\n' "$4"
             printf 'started=%s\n' "$(date +%s)"
             printf 'launcher_pid=%s\n' "$$"
+            printf 'command=%s\n' "${5:-}"
         } > "$tmp"
     ) || {
         rm -f -- "$tmp" 2>/dev/null || true
@@ -854,7 +864,7 @@ apm_exec(){
 
     # 用户 systemd 可用时，把应用放进一个独立的 transient scope。
     # 失败/不可用时保持原有直接启动行为；ps/stop/kill 不会降级到其他模式。
-    local instance_id="" instance_scope="" instance_meta=""
+    local instance_id="" instance_scope="" instance_meta="" instance_command=""
     if _apm_scope_launch_available; then
         local instance_dir=""
         instance_dir="$(_apm_instance_dir_ensure 2>/dev/null || true)"
@@ -863,7 +873,9 @@ apm_exec(){
             if [ -n "$instance_id" ]; then
                 instance_scope="apm-${instance_id}.scope"
                 instance_meta="${instance_dir}/${instance_id}.meta"
-                if ! _apm_instance_meta_write "$instance_meta" "$instance_id" "$coredir" "$instance_scope"; then
+                instance_command="$(_apm_instance_command_string "$@")"
+                if ! _apm_instance_meta_write "$instance_meta" "$instance_id" "$coredir" \
+                    "$instance_scope" "$instance_command"; then
                     instance_id=""
                     instance_scope=""
                     instance_meta=""
@@ -995,7 +1007,7 @@ _apm_cmd_ps() {
 
     _apm_lifecycle_require || return 1
 
-    local dir file id pkg scope state started started_text pids first_pid procs
+    local dir file id pkg scope state started started_text pids first_pid procs command
     local header=0
     dir="$(_apm_instance_dir 2>/dev/null || true)"
     if [ -z "$dir" ] || [ ! -d "$dir" ]; then
@@ -1037,14 +1049,16 @@ _apm_cmd_ps() {
             '' | *[!0-9]*) started_text="-" ;;
             *) started_text="$(date -d "@$started" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$started")" ;;
         esac
+        command="$(_apm_instance_meta_get "$file" command)"
+        [ -n "$command" ] || command="-"
 
         if [ "$header" = "0" ]; then
-            printf '%-8s  %-28s  %-10s  %-7s  %-5s  %s\n' \
-                ID PACKAGE STATE PID PROCS STARTED
+            printf '%-8s  %-28s  %-10s  %-7s  %-5s  %-19s  %s\n' \
+                ID PACKAGE STATE PID PROCS STARTED COMMAND
             header=1
         fi
-        printf '%-8s  %-28s  %-10s  %-7s  %-5s  %s\n' \
-            "$id" "$pkg" "$state" "$first_pid" "$procs" "$started_text"
+        printf '%-8s  %-28s  %-10s  %-7s  %-5s  %-19s  %s\n' \
+            "$id" "$pkg" "$state" "$first_pid" "$procs" "$started_text" "$command"
     done
 
     if [ "$header" = "0" ]; then

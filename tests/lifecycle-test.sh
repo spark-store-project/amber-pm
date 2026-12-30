@@ -101,9 +101,9 @@ export PATH="$WORK/bin:$PATH"
 
 instances="$WORK/runtime/apm/instances"
 
-new_meta() { # 文件 id package scope
-    printf 'version=1\nid=%s\npackage=%s\nscope=%s\nstarted=%s\nlauncher_pid=%s\n' \
-        "$2" "$3" "$4" "$(date +%s)" "9999999" > "$1"
+new_meta() { # 文件 id package scope 启动指令
+    printf 'version=1\nid=%s\npackage=%s\nscope=%s\nstarted=%s\nlauncher_pid=%s\ncommand=%s\n' \
+        "$2" "$3" "$4" "$(date +%s)" "9999999" "${5:-}" > "$1"
 }
 set_scope_active() { : > "$WORK/state/$1"; }
 
@@ -137,7 +137,7 @@ rm -f "$WORK/root/etc/apm/apm.conf"
 # --- 2. ps 列出运行实例；失效元数据清理 ----------------------------------
 export FAKE_SYSTEMD_LOG="$WORK/systemctl.log"
 : > "$FAKE_SYSTEMD_LOG"
-new_meta "$instances/aaaa1111.meta" aaaa1111 test-app apm-aaaa1111.scope
+new_meta "$instances/aaaa1111.meta" aaaa1111 test-app apm-aaaa1111.scope "/bin/sleep 10 --flag"
 new_meta "$instances/bbbb2222.meta" bbbb2222 stale-app apm-bbbb2222.scope
 set_scope_active apm-aaaa1111.scope
 out="$(run_apm ps)"
@@ -146,6 +146,7 @@ assert_eq "apm ps 返回 0" "0" "$rc"
 assert_contains "apm ps 列出实例 ID" "$out" "aaaa1111"
 assert_contains "apm ps 列出包名" "$out" "test-app"
 assert_contains "apm ps 列出状态" "$out" "active"
+assert_contains "apm ps 列出启动指令" "$out" "/bin/sleep 10 --flag"
 assert_not_contains "apm ps 忽略失效 scope" "$out" "bbbb2222"
 assert_no_file "apm ps 清理失效元数据" "$instances/bbbb2222.meta"
 

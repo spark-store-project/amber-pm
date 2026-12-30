@@ -38,13 +38,15 @@ apm launch <包名> [arg...]
 scope 外；实例元数据写到 `$XDG_RUNTIME_DIR/apm/instances/<ID>.meta`。
 
 ```bash
-apm ps                                  # ID / 包名 / 状态 / PID / 进程数 / 启动时间
+apm ps                                  # ID / 包名 / 状态 / PID / 进程数 / 启动时间 / 启动指令
 apm stop <实例ID|包名|scope>            # systemctl --user stop（15 秒后 SIGKILL）
 apm kill [-s 信号] <实例ID|包名|scope>  # 默认 SIGTERM；-9=SIGKILL
 ```
 
 - 目标按元数据解析；包名会匹配该包的全部运行实例。实例 ID 也作为
   `APM_INSTANCE_ID` 注入应用环境。
+- 启动指令来自 `apm run` 收到的命令与参数，按 shell 引号转义保存和显示；
+  升级前启动、元数据里没有该字段的实例显示 `-`。
 - 这些命令操作当前用户的 systemd 用户实例，直接以启动应用的用户运行
   （不要用 `sudo`）。
 - `systemd-run --user --scope` 在主进程退出后可能仍有后台子进程占用 scope；
