@@ -43,7 +43,7 @@ APM 目前提供 Debian 12/13 与 deepin 25 基础环境，支持将适配以上
 
 ## 使用方法
 ```
-APM - Amber Package Manager 2.2.0~alpha3
+APM - Amber Package Manager 2.2.0~alpha4
 
 Usage:
   apm [COMMAND] [OPTIONS] [PACKAGES...]
