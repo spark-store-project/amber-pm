@@ -121,7 +121,7 @@ apm_aptss_conf_load() { # [--refresh]  只做动作并返回状态，提示由�
     local refresh="${1:-}"
     local rc=0
     if [ "$refresh" = "--refresh" ] || [ ! -s "$APM_APTFAST_CONF" ]; then
-        apm_http_get "$APM_SPARK_URL/apt-fast.conf" "$APM_APTFAST_CONF" || rc=1
+        apm_http_get "$APM_SPARK_URL/apt-fast.conf" "$APM_APTFAST_CONF" 30 0 || rc=1
     fi
     if [ -s "$APM_APTFAST_CONF" ] || [ -s "$APM_APTFAST_LOCAL" ]; then
         _apm_aptss_conf_parse
@@ -180,7 +180,7 @@ apm_aptss_list_lookup() { # [--refresh]
             return 1
         fi
         log.info "$(apm_t "获取星火服务源列表 $list_name" "Fetching Spark service list $list_name")"
-        if ! apm_http_get "$APM_SPARK_URL/$list_name" "$APM_REPO_LIST_FILE"; then
+        if ! apm_http_get "$APM_SPARK_URL/$list_name" "$APM_REPO_LIST_FILE" 30 0; then
             log.debug "获取 $list_name 失败，沿用旧列表或回退到默认仓库地址"
             return 1
         fi
@@ -373,7 +373,7 @@ apm_repo_update() {
     if [ -n "$index_size" ] && [ "$index_size" -gt 0 ] 2>/dev/null; then
         index_label="$index_label（$(apm_human_size "$index_size")）"
     fi
-    apm_step "$index_label" apm_http_get "$repo/$index_name" "$tmp/$index_name" ||
+    apm_step "$index_label" apm_http_get "$repo/$index_name" "$tmp/$index_name" 600 ||
         {
             trap - EXIT
             rm -rf -- "$tmp"

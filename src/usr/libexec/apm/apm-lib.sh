@@ -1272,10 +1272,12 @@ apm_download_one() { # url dest [label] [total]
 
 # 配置/列表/索引等小文件直接用 curl 下载，写入临时文件后原子替换。
 # 不要用 aria2c：它带 -c 时对已存在的完整文件会跳过下载，导致配置无法更新。
-apm_http_get() { # url dest
-    local url="$1" dest="$2" tmp
-    local -a copts=(-fL --retry "${APM_MAXRETRY:-2}" --retry-delay 1 \
-        --connect-timeout 30 --max-time 600 --user-agent "$APM_USER_AGENT")
+apm_http_get() { # url dest [max_time] [retry]
+    local url="$1" dest="$2" max_time="${3:-30}" retry="${4:-${APM_MAXRETRY:-2}}" tmp
+    case "$max_time" in '' | *[!0-9]*) max_time=30 ;; esac
+    case "$retry" in '' | *[!0-9]*) retry="${APM_MAXRETRY:-2}" ;; esac
+    local -a copts=(-fL --retry "$retry" --retry-delay 1 \
+        --connect-timeout 30 --max-time "$max_time" --user-agent "$APM_USER_AGENT")
     if [ -t 2 ]; then
         copts+=(--progress-bar)
     else
